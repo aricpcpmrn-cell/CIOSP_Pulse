@@ -224,6 +224,64 @@ export async function adminCreateSupabaseUserWithInitialPassword(params: {
   };
 }
 
+export async function adminEnsureSupabaseUser(params: {
+  email: string;
+  initialPassword: string;
+  nomeCompleto: string;
+  cpf: string;
+  matriculaFuncional: string;
+}): Promise<{ id: string; email: string } | null> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return null;
+
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const created = await admin.auth.admin.createUser({
+    email: normalizedEmail,
+    password: params.initialPassword,
+    email_confirm: true,
+    user_metadata: {
+      nome_completo: params.nomeCompleto.trim(),
+      full_name: params.nomeCompleto.trim(),
+      cpf: params.cpf,
+      matricula_funcional: params.matriculaFuncional.trim(),
+    },
+  });
+
+  if (!created.error && created.data?.user) {
+    return {
+      id: created.data.user.id,
+      email: created.data.user.email || normalizedEmail,
+    };
+  }
+
+  // If the auth account already exists in auth.users, find it and ensure it is confirmed + password set for initial bootstrap
+  const listed = await admin.auth.admin.listUsers({ page: 1, perPage: 1000 });
+  const existing = listed.data?.users?.find(
+    (u) => (u.email || '').trim().toLowerCase() === normalizedEmail
+  );
+  if (!existing) {
+    return null;
+  }
+
+  await admin.auth.admin.updateUserById(existing.id, {
+    password: params.initialPassword,
+    email_confirm: true,
+    ban_duration: 'none',
+    user_metadata: {
+      ...(existing.user_metadata || {}),
+      nome_completo: params.nomeCompleto.trim(),
+      full_name: params.nomeCompleto.trim(),
+      cpf: params.cpf,
+      matricula_funcional: params.matriculaFuncional.trim(),
+    },
+  });
+
+  return {
+    id: existing.id,
+    email: existing.email || normalizedEmail,
+  };
+}
+
 export async function adminUpdateSupabaseUserPassword(
   userId: string,
   newPassword: string

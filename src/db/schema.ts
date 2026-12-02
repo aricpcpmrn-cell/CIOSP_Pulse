@@ -66,6 +66,12 @@ export const legacyUidMigrations = pgTable('legacy_uid_migrations', {
   migratedAt: timestamp('migrated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+export const authLocalCredentials = pgTable('auth_local_credentials', {
+  profileId: uuid('profile_id').primaryKey(),
+  passwordHash: text('password_hash').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),

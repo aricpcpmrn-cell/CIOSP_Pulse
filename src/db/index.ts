@@ -1,23 +1,12 @@
-import { drizzle, NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { Pool, PoolConfig, QueryResult, QueryResultRow } from 'pg';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { Pool, PoolConfig } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
-  var _postgresActiveLabel: string | undefined;
-  var _postgresVerified: boolean | undefined;
-  var _postgresLastErrorCode: string | null | undefined;
-  var _postgresLastDiagnostic: string | null | undefined;
-}
-
-interface ParsedUrlInfo {
-  config: PoolConfig;
-  label: string;
-  hasBracketedPassword: boolean;
-  isPlaceholderPassword: boolean;
-  hasSpecialCharsInPassword: boolean;
-  isPoolerMissingProjectRef: boolean;
-  isSupabaseHost: boolean;
+  var _postgresFallbackPool: Pool | undefined;
+  var _postgresResolvedPool: Promise<Pool> | undefined;
+  var _postgresActiveProvider: 'supabase' | 'postgres_url' | 'cloud_sql' | undefined;
 }
 
 function isLocalHostname(hostname: string): boolean {
@@ -29,401 +18,192 @@ function isLocalHostname(hostname: string): boolean {
   );
 }
 
-function shouldUseSslForHost(hostname: string, sslMode?: string | null): boolean {
+function shouldUseSsl(connectionString?: string, host?: string): boolean {
   if (process.env.DB_SSL === 'false') return false;
   if (process.env.DB_SSL === 'true') return true;
-  if (sslMode === 'disable') return false;
-  return !isLocalHostname(hostname);
-}
 
-function extractSupabaseProjectRef(): string | null {
-  const url =
-    process.env.SUPABASE_URL?.trim() || process.env.VITE_SUPABASE_URL?.trim() || '';
-  if (!url) return null;
-  try {
-    const host = new URL(url).hostname;
-    const match = host.match(/^([a-z0-9-]+)\.supabase\.co$/i);
-    return match ? match[1] : null;
-  } catch {
-    return null;
-  }
-}
-
-function safeDecodeComponent(value: string): string {
-  // Only decode if it actually contains valid %XX sequences
-  if (!/%[0-9A-Fa-f]{2}/.test(value)) return value;
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
-}
-
-function stripOuterQuotes(value: string): string {
-  const trimmed = value.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
-  }
-  return trimmed;
-}
-
-/**
- * Safely parses a PostgreSQL URI even when the password contains unencoded
- * special characters such as #, @, ?, /, :, !, or %.
- * Splits credentials from host at the LAST '@' before the host/path section.
- */
-function parsePostgresUrlSafely(rawUrl: string, label: string): ParsedUrlInfo | null {
-  const cleaned = stripOuterQuotes(rawUrl);
-  const schemeMatch = cleaned.match(/^postgres(?:ql)?:\/\/(.+)$/i);
-  if (!schemeMatch) return null;
-
-  const rest = schemeMatch[1];
-  const lastAt = rest.lastIndexOf('@');
-  if (lastAt <= 0) return null;
-
-  const authPart = rest.slice(0, lastAt);
-  const hostAndPath = rest.slice(lastAt + 1);
-
-  const firstColon = authPart.indexOf(':');
-  const rawUser = firstColon >= 0 ? authPart.slice(0, firstColon) : authPart;
-  const rawPassword = firstColon >= 0 ? authPart.slice(firstColon + 1) : '';
-
-  const user = safeDecodeComponent(rawUser);
-  const password = safeDecodeComponent(rawPassword);
-
-  // Separate query string from host/database
-  const queryIdx = hostAndPath.indexOf('?');
-  const hostDbPart = queryIdx >= 0 ? hostAndPath.slice(0, queryIdx) : hostAndPath;
-  const queryPart = queryIdx >= 0 ? hostAndPath.slice(queryIdx + 1) : '';
-  const searchParams = new URLSearchParams(queryPart);
-
-  const slashIdx = hostDbPart.indexOf('/');
-  const hostPortPart = slashIdx >= 0 ? hostDbPart.slice(0, slashIdx) : hostDbPart;
-  const rawDatabase = slashIdx >= 0 ? hostDbPart.slice(slashIdx + 1) : 'postgres';
-  const database = safeDecodeComponent(rawDatabase) || 'postgres';
-
-  let host = hostPortPart;
-  let port = 5432;
-  if (hostPortPart.startsWith('[')) {
-    // IPv6 literal [::1]:5432
-    const closeBracket = hostPortPart.indexOf(']');
-    if (closeBracket > 0) {
-      host = hostPortPart.slice(1, closeBracket);
-      const after = hostPortPart.slice(closeBracket + 1);
-      if (after.startsWith(':')) {
-        const p = Number(after.slice(1));
-        if (Number.isFinite(p) && p > 0) port = p;
-      }
-    }
-  } else {
-    const portColon = hostPortPart.lastIndexOf(':');
-    if (portColon > 0) {
-      const candidatePort = Number(hostPortPart.slice(portColon + 1));
-      if (Number.isFinite(candidatePort) && candidatePort > 0) {
-        host = hostPortPart.slice(0, portColon);
-        port = candidatePort;
-      }
+  if (connectionString) {
+    try {
+      const parsed = new URL(connectionString);
+      if (parsed.searchParams.get('sslmode') === 'disable') return false;
+      return !isLocalHostname(parsed.hostname);
+    } catch {
+      return true;
     }
   }
 
-  if (!host) return null;
+  if (host) {
+    return (
+      host.includes('supabase.co') ||
+      host.includes('supabase.com') ||
+      host.includes('pooler.')
+    );
+  }
 
-  const isServerless = Boolean(process.env.VERCEL);
-  const sslEnabled = shouldUseSslForHost(host, searchParams.get('sslmode'));
-  const isSupabaseHost =
-    host.includes('supabase.co') ||
-    host.includes('supabase.com') ||
-    host.includes('pooler.');
+  return false;
+}
 
-  const hasBracketedPassword = password.startsWith('[') && password.endsWith(']') && password.length > 2;
-  const lowerPw = password.toLowerCase();
-  const isPlaceholderPassword =
-    lowerPw.includes('your-password') ||
-    lowerPw.includes('sua-senha') ||
-    lowerPw.includes('your_password') ||
-    lowerPw === '[password]' ||
-    lowerPw === 'password';
-  const hasSpecialCharsInPassword = /[@#?/%:!$&+=]/.test(rawPassword);
-  const isPoolerMissingProjectRef =
-    host.includes('pooler.supabase.com') && user === 'postgres';
+function getConnectionString(): string {
+  const raw =
+    process.env.DATABASE_URL?.trim() || process.env.SUPABASE_DB_URL?.trim() || '';
+  if (!raw || /\[YOUR|PROJECT-REF|SENHA/i.test(raw)) {
+    return '';
+  }
+  return raw;
+}
+
+function hasFallbackSqlEnv(): boolean {
+  return Boolean(!process.env.VERCEL && process.env.SQL_HOST && process.env.SQL_DB_NAME);
+}
+
+export function getDatabaseRuntimeInfo() {
+  const connectionString = getConnectionString();
+  const inferredProvider: 'supabase' | 'postgres_url' | 'cloud_sql' =
+    global._postgresActiveProvider ??
+    (connectionString.includes('supabase.co') || connectionString.includes('supabase.com')
+      ? 'supabase'
+      : connectionString
+        ? 'postgres_url'
+        : 'cloud_sql');
 
   return {
-    label,
-    hasBracketedPassword,
-    isPlaceholderPassword,
-    hasSpecialCharsInPassword,
-    isPoolerMissingProjectRef,
-    isSupabaseHost,
-    config: {
-      host,
-      port,
-      user,
-      password,
-      database,
-      ssl: sslEnabled ? { rejectUnauthorized: false } : undefined,
-      max: isServerless ? 3 : 10,
-      idleTimeoutMillis: isServerless ? 10000 : 30000,
-      connectionTimeoutMillis: 15000,
-    },
+    provider: inferredProvider,
+    runtime: process.env.VERCEL ? 'vercel_serverless' : 'node_server',
+    sslEnabled:
+      inferredProvider === 'cloud_sql'
+        ? shouldUseSsl(undefined, process.env.SQL_HOST)
+        : shouldUseSsl(connectionString || undefined, process.env.SQL_HOST),
   };
 }
 
-function buildCandidatePoolConfigs(): ParsedUrlInfo[] {
-  const candidates: ParsedUrlInfo[] = [];
-  const projectRef = extractSupabaseProjectRef();
-
-  const rawUrls: Array<{ label: string; value: string | undefined }> = [
-    { label: 'DATABASE_URL', value: process.env.DATABASE_URL },
-    { label: 'DIRECT_URL', value: process.env.DIRECT_URL },
-    { label: 'SUPABASE_DB_URL', value: process.env.SUPABASE_DB_URL },
-  ];
-
-  for (const item of rawUrls) {
-    if (!item.value?.trim()) continue;
-    const parsed = parsePostgresUrlSafely(item.value, item.label);
-    if (!parsed) continue;
-
-    // If user copied Supabase template with brackets around real password, e.g. [MyPass],
-    // try the unwrapped password FIRST (avoiding failed cold-start auth), keeping literal as fallback.
-    if (parsed.hasBracketedPassword && !parsed.isPlaceholderPassword) {
-      const unwrappedPw = String(parsed.config.password || '').slice(1, -1);
-      candidates.push({
-        ...parsed,
-        label: `${item.label}(unbracketed)`,
-        hasBracketedPassword: false,
-        config: {
-          ...parsed.config,
-          password: unwrappedPw,
-        },
-      });
-    }
-
-    candidates.push(parsed);
-
-    // If connecting to Supabase Supavisor pooler with plain user "postgres", also add postgres.<projectRef>
-    if (parsed.isPoolerMissingProjectRef && projectRef) {
-      if (parsed.hasBracketedPassword && !parsed.isPlaceholderPassword) {
-        const unwrappedPw = String(parsed.config.password || '').slice(1, -1);
-        candidates.push({
-          ...parsed,
-          label: `${item.label}(pooler-ref+unbracketed)`,
-          hasBracketedPassword: false,
-          isPoolerMissingProjectRef: false,
-          config: {
-            ...parsed.config,
-            user: `postgres.${projectRef}`,
-            password: unwrappedPw,
-          },
-        });
-      }
-      candidates.push({
-        ...parsed,
-        label: `${item.label}(pooler-ref)`,
-        isPoolerMissingProjectRef: false,
-        config: {
-          ...parsed.config,
-          user: `postgres.${projectRef}`,
-        },
-      });
-    }
-  }
-
-  return candidates;
-}
-
-function createInitialPool(): Pool {
-  const candidates = buildCandidatePoolConfigs();
-  if (candidates.length > 0) {
-    // Prefer first non-placeholder candidate if available
-    const preferred =
-      candidates.find((c) => !c.isPlaceholderPassword) || candidates[0];
-    global._postgresActiveLabel = preferred.label;
-    const p = new Pool(preferred.config);
-    p.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
-    });
-    return p;
-  }
-
-  // Fallback to individual SQL_* env vars (AI Studio preview Cloud SQL)
-  const isServerless = Boolean(process.env.VERCEL);
-  const host = process.env.SQL_HOST || 'localhost';
-  global._postgresActiveLabel = 'SQL_HOST';
-  const p = new Pool({
-    host,
+function buildSqlHostPool(isServerless: boolean): Pool {
+  const config: PoolConfig = {
+    host: process.env.SQL_HOST,
     port: process.env.SQL_PORT ? Number(process.env.SQL_PORT) : 5432,
     user: process.env.SQL_USER,
     password: process.env.SQL_PASSWORD,
     database: process.env.SQL_DB_NAME,
-    ssl: shouldUseSslForHost(host) ? { rejectUnauthorized: false } : undefined,
+    ssl: shouldUseSsl(undefined, process.env.SQL_HOST)
+      ? { rejectUnauthorized: false }
+      : undefined,
     max: isServerless ? 3 : 10,
     idleTimeoutMillis: isServerless ? 10000 : 30000,
     connectionTimeoutMillis: 15000,
-  });
+  };
+  const p = new Pool(config);
   p.on('error', (err) => {
-    console.error('Unexpected error on idle SQL pool client:', err);
+    console.error('Unexpected error on idle fallback SQL pool client:', err);
   });
   return p;
 }
 
-export const createPool = () => {
+async function resolveActivePool(): Promise<Pool> {
+  const primary = global._postgresPool!;
+  const fallback = global._postgresFallbackPool;
+  if (!fallback) return primary;
+
+  if (!global._postgresResolvedPool) {
+    global._postgresResolvedPool = (async () => {
+      try {
+        await primary.query('SELECT 1');
+        return primary;
+      } catch {
+        global._postgresActiveProvider = 'cloud_sql';
+        void primary.end().catch(() => {});
+        return fallback;
+      }
+    })();
+  }
+  return global._postgresResolvedPool;
+}
+
+export const createPool = (): Pool => {
   if (!global._postgresPool) {
-    global._postgresPool = createInitialPool();
-  }
-  return global._postgresPool;
-};
+    const connectionString = getConnectionString();
+    const isServerless = Boolean(process.env.VERCEL);
+    const canFallback = Boolean(connectionString && hasFallbackSqlEnv());
 
-let activePool: Pool = createPool();
-let activeDb: NodePgDatabase<typeof schema> = drizzle(activePool, { schema });
-
-/**
- * Attempts to self-heal if the primary DATABASE_URL failed authentication (e.g.
- * brackets left around password, missing pooler project ref, or DIRECT_URL is valid).
- * Returns true if a working PostgreSQL connection is active.
- */
-let healPromise: Promise<boolean> | null = null;
-
-export async function verifyAndHealDatabaseConnection(forceProbe = false): Promise<{
-  connected: boolean;
-  activeSource: string;
-  errorCode: string | null;
-  diagnostic: string | null;
-}> {
-  if (global._postgresVerified && !forceProbe) {
-    return {
-      connected: true,
-      activeSource: global._postgresActiveLabel || 'unknown',
-      errorCode: null,
-      diagnostic: null,
-    };
-  }
-
-  // Fast probe on active pool
-  try {
-    await activePool.query('SELECT 1');
-    global._postgresVerified = true;
-    global._postgresLastErrorCode = null;
-    global._postgresLastDiagnostic = null;
-    return {
-      connected: true,
-      activeSource: global._postgresActiveLabel || 'unknown',
-      errorCode: null,
-      diagnostic: null,
-    };
-  } catch (primaryErr: unknown) {
-    global._postgresVerified = false;
-    const pgErr = primaryErr as { code?: string; message?: string };
-    global._postgresLastErrorCode = pgErr?.code || 'CONNECTION_ERROR';
-
-    // Try alternate URL candidates (e.g. unbracketed password, pooler project ref, DIRECT_URL)
-    if (!healPromise) {
-      healPromise = (async () => {
-        const candidates = buildCandidatePoolConfigs();
-        for (const candidate of candidates) {
-          if (candidate.label === global._postgresActiveLabel) continue;
-          const testPool = new Pool({
-            ...candidate.config,
-            max: 2,
-            connectionTimeoutMillis: 8000,
-          });
-          try {
-            await testPool.query('SELECT 1');
-            await testPool.end().catch(() => {});
-
-            // Promote this working candidate to the active global pool
-            const promoted = new Pool(candidate.config);
-            promoted.on('error', (err) => {
-              console.error('Unexpected error on idle SQL pool client:', err);
-            });
-            const oldPool = activePool;
-            activePool = promoted;
-            global._postgresPool = promoted;
-            global._postgresActiveLabel = candidate.label;
-            global._postgresVerified = true;
-            activeDb = drizzle(promoted, { schema });
-            global._postgresLastErrorCode = null;
-            global._postgresLastDiagnostic = null;
-            void oldPool.end().catch(() => {});
-            console.log(`Database connection healed using ${candidate.label}.`);
-            return true;
-          } catch {
-            await testPool.end().catch(() => {});
-          }
+    const primaryConfig: PoolConfig = connectionString
+      ? {
+          connectionString,
+          ssl: shouldUseSsl(connectionString)
+            ? { rejectUnauthorized: false }
+            : undefined,
+          max: isServerless ? 3 : 10,
+          idleTimeoutMillis: isServerless ? 10000 : 30000,
+          connectionTimeoutMillis: canFallback ? 4000 : 15000,
         }
-        return false;
-      })().finally(() => {
-        healPromise = null;
-      });
-    }
+      : {
+          host: process.env.SQL_HOST,
+          port: process.env.SQL_PORT ? Number(process.env.SQL_PORT) : 5432,
+          user: process.env.SQL_USER,
+          password: process.env.SQL_PASSWORD,
+          database: process.env.SQL_DB_NAME,
+          ssl: shouldUseSsl(undefined, process.env.SQL_HOST)
+            ? { rejectUnauthorized: false }
+            : undefined,
+          max: isServerless ? 3 : 10,
+          idleTimeoutMillis: isServerless ? 10000 : 30000,
+          connectionTimeoutMillis: 15000,
+        };
 
-    const healed = await healPromise;
-    if (healed) {
-      return {
-        connected: true,
-        activeSource: global._postgresActiveLabel || 'healed',
-        errorCode: null,
-        diagnostic: null,
-      };
-    }
+    global._postgresPool = new Pool(primaryConfig);
+    global._postgresPool.on('error', (err) => {
+      console.error('Unexpected error on idle SQL pool client:', err);
+    });
 
-    // Build safe, zero-secret diagnostic hint
-    const candidates = buildCandidatePoolConfigs();
-    const first = candidates[0];
-    let diagnostic = 'Falha na conexão com o PostgreSQL.';
-    if (first?.isPlaceholderPassword) {
-      diagnostic =
-        'DATABASE_URL contém uma senha de exemplo (ex.: [YOUR-PASSWORD]). Substitua pela senha real do banco PostgreSQL no Supabase.';
-    } else if (pgErr?.code === '28P01') {
-      diagnostic = first?.isPoolerMissingProjectRef
-        ? 'Autenticação PostgreSQL falhou (28P01): no Connection Pooler do Supabase use o usuário "postgres.<project-ref>" e verifique a senha do banco.'
-        : 'Autenticação PostgreSQL falhou (28P01): a senha em DATABASE_URL não corresponde à senha atual do banco PostgreSQL no Supabase.';
-    } else if (pgErr?.code === 'ENOTFOUND' || pgErr?.code === 'ECONNREFUSED') {
-      diagnostic = `Host PostgreSQL inacessível (${pgErr.code}). Verifique DATABASE_URL.`;
+    if (canFallback) {
+      global._postgresFallbackPool = buildSqlHostPool(isServerless);
     }
-    global._postgresLastDiagnostic = diagnostic;
-
-    return {
-      connected: false,
-      activeSource: global._postgresActiveLabel || 'unknown',
-      errorCode: global._postgresLastErrorCode,
-      diagnostic,
-    };
   }
-}
 
-export function getDatabaseRuntimeInfo() {
-  const candidates = buildCandidatePoolConfigs();
-  const primary = candidates[0];
-  const isSupabase =
-    Boolean(primary?.isSupabaseHost) ||
-    Boolean(process.env.SUPABASE_URL?.trim() || process.env.VITE_SUPABASE_URL?.trim());
+  const primary = global._postgresPool;
+  if (!global._postgresFallbackPool) {
+    return primary;
+  }
 
-  return {
-    provider: isSupabase ? 'supabase' : primary ? 'postgres_url' : 'cloud_sql',
-    runtime: process.env.VERCEL ? 'vercel_serverless' : 'node_server',
-    sslEnabled: Boolean(primary?.config.ssl),
-  };
-}
-
-// Dynamic proxies so healing/promoting a new Pool seamlessly updates all consumers
-export const pool = new Proxy({} as Pool, {
-  get(_target, prop) {
-    const value = (activePool as unknown as Record<PropertyKey, unknown>)[prop];
-    return typeof value === 'function' ? value.bind(activePool) : value;
-  },
-}) as Pool & {
-  query: <R extends QueryResultRow = QueryResultRow>(
-    text: string,
-    values?: unknown[]
-  ) => Promise<QueryResult<R>>;
+  return new Proxy(primary, {
+    get(target, prop, receiver) {
+      if (prop === 'query') {
+        return (...args: unknown[]) => {
+          const last = args[args.length - 1];
+          if (typeof last === 'function') {
+            resolveActivePool()
+              .then((p) => (p.query as (...a: unknown[]) => unknown)(...args))
+              .catch((err) => (last as (e: unknown) => void)(err));
+            return undefined;
+          }
+          return resolveActivePool().then((p) =>
+            (p.query as (...a: unknown[]) => Promise<unknown>)(...args)
+          );
+        };
+      }
+      if (prop === 'connect') {
+        return (...args: unknown[]) => {
+          const last = args[args.length - 1];
+          if (typeof last === 'function') {
+            resolveActivePool()
+              .then((p) => (p.connect as (...a: unknown[]) => unknown)(...args))
+              .catch((err) => (last as (e: unknown) => void)(err));
+            return undefined;
+          }
+          return resolveActivePool().then((p) => p.connect());
+        };
+      }
+      if (prop === 'end') {
+        return async () => {
+          await Promise.allSettled([
+            target.end(),
+            global._postgresFallbackPool?.end(),
+          ]);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
 };
 
-export const db = new Proxy({} as NodePgDatabase<typeof schema>, {
-  get(_target, prop) {
-    const value = (activeDb as unknown as Record<PropertyKey, unknown>)[prop];
-    return typeof value === 'function' ? value.bind(activeDb) : value;
-  },
-});
+export const pool = createPool();
+
+export const db = drizzle(pool, { schema });

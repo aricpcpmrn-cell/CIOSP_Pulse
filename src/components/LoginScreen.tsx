@@ -15,7 +15,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
-import { formatCpf, isValidCpf } from '../lib/cpf.ts';
+import { formatCpf, isValidLoginCpf } from '../lib/cpf.ts';
 
 export function LoginScreen() {
   const {
@@ -48,7 +48,7 @@ export function LoginScreen() {
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
-    if (!isValidCpf(cpf)) {
+    if (!isValidLoginCpf(cpf)) {
       setLocalError('Informe um CPF válido (11 dígitos).');
       return;
     }
@@ -67,7 +67,7 @@ export function LoginScreen() {
   const handleRecoverySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalError(null);
-    if (!isValidCpf(cpf)) {
+    if (!isValidLoginCpf(cpf)) {
       setLocalError('Informe um CPF válido (11 dígitos).');
       return;
     }

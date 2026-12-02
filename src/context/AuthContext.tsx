@@ -1,8 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { Session } from '@supabase/supabase-js';
 import { isSupabaseAuthConfigured, supabase } from '../lib/supabase.ts';
 import { api, ApiHttpError } from '../lib/api.ts';
-import { isValidCpf, normalizeCpf } from '../lib/cpf.ts';
+import { isValidLoginCpf, normalizeCpf } from '../lib/cpf.ts';
 import { AiConfigInfo, UserPermissions, UserProfile } from '../types.ts';
 
 export interface AuthUser {
@@ -35,8 +34,32 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+const SERVER_TOKEN_STORAGE_KEY = 'ciosp_pulse_session_token';
 const GENERIC_LOGIN_ERROR =
   'CPF ou senha inválidos. Verifique os dados informados.';
+
+function readStoredServerToken(): string | null {
+  try {
+    return typeof window !== 'undefined'
+      ? window.sessionStorage.getItem(SERVER_TOKEN_STORAGE_KEY)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredServerToken(token: string | null) {
+  try {
+    if (typeof window === 'undefined') return;
+    if (token) {
+      window.sessionStorage.setItem(SERVER_TOKEN_STORAGE_KEY, token);
+    } else {
+      window.sessionStorage.removeItem(SERVER_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage restrictions
+  }
+}
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
@@ -54,69 +77,65 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const getToken = useCallback(async (): Promise<string> => {
-    if (!supabase) {
-      throw new Error('Supabase Auth não configurado.');
+    if (supabase) {
+      const { data } = await supabase.auth.getSession();
+      if (data.session?.access_token) {
+        return data.session.access_token;
+      }
     }
-    const { data, error } = await supabase.auth.getSession();
-    if (error || !data.session?.access_token) {
-      throw new Error('Usuário não autenticado.');
+    const serverToken = readStoredServerToken();
+    if (serverToken) {
+      return serverToken;
     }
-    return data.session.access_token;
+    throw new Error('Usuário não autenticado.');
   }, []);
 
-  const verifySessionWithBackend = useCallback(
-    async (session: Session | null) => {
-      if (!session?.access_token || !supabase) {
-        setUser(null);
-        setProfile(null);
-        setPermissions(null);
-        setAiConfig(null);
-        setLoading(false);
-        return;
-      }
-
-      try {
-        const me = await api.getMe(async () => session.access_token);
-        setUser({
-          uid: me.profile.id,
-          email: me.profile.email,
-          cpf: me.profile.cpf,
-          displayName: me.profile.nomeCompleto,
-        });
-        setProfile(me.profile);
-        setPermissions(me.permissions);
-        setAiConfig(me.aiConfig);
-        setAuthError(null);
-      } catch (err: unknown) {
-        // Blocked, inactive, pending, or revoked session -> sign out immediately
-        await supabase.auth.signOut();
-        setUser(null);
-        setProfile(null);
-        setPermissions(null);
-        setAiConfig(null);
-        if (err instanceof ApiHttpError && (err.status === 403 || err.status === 401)) {
-          setAuthError(err.message);
-        } else {
-          setAuthError(
-            'Não foi possível validar sua sessão no servidor. Tente novamente.'
-          );
-        }
-      } finally {
-        setLoading(false);
-      }
-    },
-    []
-  );
-
-  useEffect(() => {
-    if (!isSupabaseAuthConfigured || !supabase) {
+  const verifyAccessTokenWithBackend = useCallback(async (accessToken: string | null) => {
+    if (!accessToken) {
+      setUser(null);
+      setProfile(null);
+      setPermissions(null);
+      setAiConfig(null);
       setLoading(false);
       return;
     }
 
+    try {
+      const me = await api.getMe(async () => accessToken);
+      setUser({
+        uid: me.profile.id,
+        email: me.profile.email,
+        cpf: me.profile.cpf,
+        displayName: me.profile.nomeCompleto,
+      });
+      setProfile(me.profile);
+      setPermissions(me.permissions);
+      setAiConfig(me.aiConfig);
+      setAuthError(null);
+    } catch (err: unknown) {
+      writeStoredServerToken(null);
+      if (supabase) {
+        await supabase.auth.signOut().catch(() => {});
+      }
+      setUser(null);
+      setProfile(null);
+      setPermissions(null);
+      setAiConfig(null);
+      if (err instanceof ApiHttpError && (err.status === 403 || err.status === 401)) {
+        setAuthError(err.message);
+      } else {
+        setAuthError(
+          'Não foi possível validar sua sessão no servidor. Tente novamente.'
+        );
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
     let active = true;
 
-    // Detect recovery hash before session resolution
     if (
       typeof window !== 'undefined' &&
       (window.location.hash.includes('type=recovery') ||
@@ -125,15 +144,31 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setIsPasswordRecovery(true);
     }
 
-    supabase.auth
-      .getSession()
-      .then(({ data }) => {
+    const bootstrapSession = async () => {
+      try {
+        if (isSupabaseAuthConfigured && supabase) {
+          const { data } = await supabase.auth.getSession();
+          if (!active) return;
+          if (data.session?.access_token) {
+            await verifyAccessTokenWithBackend(data.session.access_token);
+            return;
+          }
+        }
+        const serverToken = readStoredServerToken();
         if (!active) return;
-        void verifySessionWithBackend(data.session ?? null);
-      })
-      .catch(() => {
+        await verifyAccessTokenWithBackend(serverToken);
+      } catch {
         if (active) setLoading(false);
-      });
+      }
+    };
+
+    void bootstrapSession();
+
+    if (!isSupabaseAuthConfigured || !supabase) {
+      return () => {
+        active = false;
+      };
+    }
 
     const {
       data: { subscription },
@@ -145,18 +180,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       if (event === 'SIGNED_OUT') {
-        setUser(null);
-        setProfile(null);
-        setPermissions(null);
-        setAiConfig(null);
-        setIsPasswordRecovery(false);
-        setLoading(false);
+        if (!readStoredServerToken()) {
+          setUser(null);
+          setProfile(null);
+          setPermissions(null);
+          setAiConfig(null);
+          setIsPasswordRecovery(false);
+          setLoading(false);
+        }
         return;
       }
       if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-        // Defer backend verification slightly out of Supabase's internal auth lock
         setTimeout(() => {
-          if (active) void verifySessionWithBackend(session);
+          if (active) {
+            void verifyAccessTokenWithBackend(session?.access_token ?? readStoredServerToken());
+          }
         }, 0);
       }
     });
@@ -165,21 +203,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       active = false;
       subscription.unsubscribe();
     };
-  }, [verifySessionWithBackend]);
+  }, [verifyAccessTokenWithBackend]);
 
   const signInWithCpf = async (cpfInput: string, password: string) => {
     setAuthError(null);
     setAuthNotice(null);
 
-    if (!isSupabaseAuthConfigured || !supabase) {
-      setAuthError(
-        'Autenticação indisponível: configure VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY.'
-      );
-      return;
-    }
-
     const cpfDigits = normalizeCpf(cpfInput);
-    if (!isValidCpf(cpfDigits)) {
+    if (!isValidLoginCpf(cpfDigits)) {
       setAuthError('Informe um CPF válido com 11 dígitos.');
       return;
     }
@@ -196,27 +227,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         session?: {
           access_token: string;
           refresh_token: string;
+          authMode?: 'supabase' | 'server';
         };
         profile?: UserProfile;
         permissions?: UserPermissions;
       };
 
-      if (!res.ok || !body.session?.access_token || !body.session?.refresh_token) {
+      if (!res.ok || !body.session?.access_token) {
         setAuthError(body.error || GENERIC_LOGIN_ERROR);
         return;
       }
 
-      const { data: sessionData, error: sessionErr } = await supabase.auth.setSession({
-        access_token: body.session.access_token,
-        refresh_token: body.session.refresh_token,
-      });
-
-      if (sessionErr || !sessionData.session) {
-        setAuthError('Não foi possível inicializar sua sessão. Tente novamente.');
+      if (body.session.authMode === 'supabase' && supabase && body.session.refresh_token) {
+        writeStoredServerToken(null);
+        const { data: sessionData, error: sessionErr } = await supabase.auth.setSession({
+          access_token: body.session.access_token,
+          refresh_token: body.session.refresh_token,
+        });
+        if (sessionErr || !sessionData.session) {
+          setAuthError('Não foi possível inicializar sua sessão. Tente novamente.');
+          return;
+        }
+        await verifyAccessTokenWithBackend(sessionData.session.access_token);
         return;
       }
 
-      await verifySessionWithBackend(sessionData.session);
+      // Server-signed JWT session (preview resilience when Supabase service_role key is unavailable)
+      writeStoredServerToken(body.session.access_token);
+      if (supabase) {
+        await supabase.auth.signOut().catch(() => {});
+      }
+      await verifyAccessTokenWithBackend(body.session.access_token);
     } catch {
       setAuthError('Erro de comunicação com o servidor de autenticação. Tente novamente.');
     }
@@ -227,7 +268,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setAuthNotice(null);
 
     const cpfDigits = normalizeCpf(cpfInput);
-    if (!isValidCpf(cpfDigits)) {
+    if (!isValidLoginCpf(cpfDigits)) {
       setAuthError('Informe um CPF válido com 11 dígitos.');
       return false;
     }
@@ -260,21 +301,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const completeFirstPassword = async (newPassword: string): Promise<boolean> => {
     setAuthError(null);
     setAuthNotice(null);
-    if (!supabase) {
-      setAuthError('Supabase Auth não configurado.');
-      return false;
-    }
 
     try {
       await api.completeFirstPassword(newPassword, getToken);
 
-      // Refresh Supabase session token cleanly after server-side password update
-      const refreshed = await supabase.auth.refreshSession().catch(() => null);
-      const nextSession =
-        refreshed?.data?.session ?? (await supabase.auth.getSession()).data.session;
+      if (supabase && !readStoredServerToken()) {
+        const refreshed = await supabase.auth.refreshSession().catch(() => null);
+        const nextToken =
+          refreshed?.data?.session?.access_token ??
+          (await supabase.auth.getSession()).data.session?.access_token ??
+          null;
+        if (nextToken) {
+          await verifyAccessTokenWithBackend(nextToken);
+          return true;
+        }
+      }
 
-      if (nextSession) {
-        await verifySessionWithBackend(nextSession);
+      const token = await getToken().catch(() => null);
+      if (token) {
+        await verifyAccessTokenWithBackend(token);
       } else {
         setProfile((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
       }
@@ -290,23 +335,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const updatePassword = async (newPassword: string): Promise<boolean> => {
     setAuthError(null);
     setAuthNotice(null);
-    if (!supabase) {
-      setAuthError('Supabase Auth não configurado.');
-      return false;
+
+    const serverToken = readStoredServerToken();
+    if (serverToken || !supabase) {
+      try {
+        await api.changePassword(newPassword, getToken);
+        setIsPasswordRecovery(false);
+        setAuthNotice('Senha atualizada com sucesso.');
+        return true;
+      } catch (err: unknown) {
+        setAuthError(
+          err instanceof Error ? err.message : 'Não foi possível atualizar a senha.'
+        );
+        return false;
+      }
     }
+
     const { error } = await supabase.auth.updateUser({ password: newPassword });
     if (error) {
-      setAuthError(error.message || 'Não foi possível atualizar a senha.');
-      return false;
+      try {
+        await api.changePassword(newPassword, getToken);
+        setIsPasswordRecovery(false);
+        setAuthNotice('Senha atualizada com sucesso.');
+        return true;
+      } catch (fallbackErr: unknown) {
+        setAuthError(
+          fallbackErr instanceof Error
+            ? fallbackErr.message
+            : error.message || 'Não foi possível atualizar a senha.'
+        );
+        return false;
+      }
     }
+
     setIsPasswordRecovery(false);
     setAuthNotice('Senha atualizada com sucesso.');
     if (typeof window !== 'undefined' && window.location.hash) {
       window.history.replaceState(null, '', window.location.pathname);
     }
     const { data } = await supabase.auth.getSession();
-    if (data.session) {
-      await verifySessionWithBackend(data.session);
+    if (data.session?.access_token) {
+      await verifyAccessTokenWithBackend(data.session.access_token);
     }
     return true;
   };
@@ -314,8 +383,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const signOut = async () => {
     setAuthError(null);
     setAuthNotice(null);
+    writeStoredServerToken(null);
     if (supabase) {
-      await supabase.auth.signOut();
+      await supabase.auth.signOut().catch(() => {});
     }
     setUser(null);
     setProfile(null);
@@ -325,10 +395,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const refreshProfile = useCallback(async () => {
-    if (!supabase) return;
-    const { data } = await supabase.auth.getSession();
-    await verifySessionWithBackend(data.session ?? null);
-  }, [verifySessionWithBackend]);
+    const token = await getToken().catch(() => null);
+    await verifyAccessTokenWithBackend(token);
+  }, [getToken, verifyAccessTokenWithBackend]);
 
   return (
     <AuthContext.Provider
@@ -338,7 +407,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         permissions,
         aiConfig,
         loading,
-        isConfigured: isSupabaseAuthConfigured,
+        isConfigured: true,
         isPasswordRecovery,
         mustChangePassword: Boolean(profile?.mustChangePassword),
         authError,

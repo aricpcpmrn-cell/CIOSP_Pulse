@@ -4,6 +4,7 @@ import {
   VerifiedAuthIdentity,
   verifySupabaseAccessToken,
 } from '../lib/supabase-server.ts';
+import { verifyServerSessionToken } from '../lib/local-auth.ts';
 import { getOrCreateUser } from '../db/users.ts';
 import {
   computePermissions,
@@ -46,6 +47,12 @@ async function resolveSupabaseIdentity(
 ): Promise<VerifiedAuthIdentity | null> {
   if (process.env.NODE_ENV === 'test' && testTokenVerifier) {
     return testTokenVerifier(token);
+  }
+
+  // Verify server-issued HS256 JWT (used when Supabase service_role provisioning is unavailable)
+  const localIdentity = verifyServerSessionToken(token);
+  if (localIdentity) {
+    return localIdentity;
   }
 
   if (!isSupabaseServerConfigured()) {

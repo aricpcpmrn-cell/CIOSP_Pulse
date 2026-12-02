@@ -1,13 +1,25 @@
 import { and, desc, eq, ilike, ne, or, sql } from 'drizzle-orm';
-import { db, pool, verifyAndHealDatabaseConnection } from './index.ts';
-import { auditLogs, profiles, users } from './schema.ts';
+import { db, pool } from './index.ts';
+import { auditLogs, authLocalCredentials, profiles, users } from './schema.ts';
 import { AccessRole, AuditLogEntry, UserPermissions, UserProfile, UserStatus } from '../types.ts';
-import { normalizeCpf } from '../lib/cpf.ts';
+import {
+  buildInternalCpfAuthEmail,
+  MASTER_ADMIN_CPF,
+  normalizeCpf,
+} from '../lib/cpf.ts';
+import {
+  adminEnsureSupabaseUser,
+  isSupabaseAdminConfigured,
+} from '../lib/supabase-server.ts';
+import { hashPasswordScrypt, verifyPasswordScrypt } from '../lib/local-auth.ts';
+
+const MASTER_FALLBACK_UUID = '00000000-0000-4000-8000-000000000001';
 
 const VALID_ROLES = new Set<AccessRole>(['ADMINISTRADOR', 'ANALISTA', 'CONSULTA']);
 const VALID_STATUSES = new Set<UserStatus>(['PENDENTE', 'ATIVO', 'INATIVO', 'BLOQUEADO']);
 
 let authTablesChecked = false;
+let masterBootstrapPromise: Promise<void> | null = null;
 
 export class ProfileDomainError extends Error {
   statusCode: number;
@@ -105,13 +117,28 @@ function serializeAuditLog(row: typeof auditLogs.$inferSelect): AuditLogEntry {
 export async function ensureAuthTablesExist(): Promise<void> {
   if (authTablesChecked) return;
   try {
-    const dbStatus = await verifyAndHealDatabaseConnection();
-    if (!dbStatus.connected) return;
-
     const check = await pool.query<{ p: string | null; a: string | null }>(
       `SELECT to_regclass('public.profiles')::text AS p, to_regclass('public.audit_logs')::text AS a`
     );
     if (check.rows[0]?.p && check.rows[0]?.a) {
+      // Ensure migration 003 columns (cpf, must_change_password) exist on pre-existing Supabase databases
+      const colCheck = await pool.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'profiles'
+           AND column_name IN ('cpf', 'must_change_password')`
+      );
+      const present = new Set(colCheck.rows.map((r) => r.column_name));
+      if (!present.has('cpf') || !present.has('must_change_password')) {
+        try {
+          await pool.query(`
+            ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS cpf text;
+            ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS must_change_password boolean NOT NULL DEFAULT false;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_profiles_cpf_unique ON public.profiles (cpf) WHERE cpf IS NOT NULL;
+          `);
+        } catch (alterErr) {
+          console.error('Could not auto-add cpf/must_change_password columns:', alterErr);
+        }
+      }
       authTablesChecked = true;
       return;
     }
@@ -160,6 +187,152 @@ export async function ensureAuthTablesExist(): Promise<void> {
   } catch (err) {
     console.error('Error ensuring auth tables exist:', err);
   }
+}
+
+export async function setLocalPasswordHash(
+  profileId: string,
+  plainPassword: string
+): Promise<void> {
+  const hash = hashPasswordScrypt(plainPassword);
+  const now = new Date();
+  await db
+    .insert(authLocalCredentials)
+    .values({
+      profileId,
+      passwordHash: hash,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: authLocalCredentials.profileId,
+      set: {
+        passwordHash: hash,
+        updatedAt: now,
+      },
+    });
+}
+
+export async function hasLocalPasswordHash(profileId: string): Promise<boolean> {
+  try {
+    const [row] = await db
+      .select({ profileId: authLocalCredentials.profileId })
+      .from(authLocalCredentials)
+      .where(eq(authLocalCredentials.profileId, profileId))
+      .limit(1);
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+export async function verifyLocalPasswordHash(
+  profileId: string,
+  plainPassword: string
+): Promise<boolean> {
+  try {
+    const [row] = await db
+      .select({ passwordHash: authLocalCredentials.passwordHash })
+      .from(authLocalCredentials)
+      .where(eq(authLocalCredentials.profileId, profileId))
+      .limit(1);
+    if (!row) return false;
+    return verifyPasswordScrypt(plainPassword, row.passwordHash);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Idempotently provisions the initial Master Administrator account
+ * (CPF 000.000.000-00, initial password admin01) when no profile with that CPF exists yet.
+ * Uses Supabase Auth when SUPABASE_SERVICE_ROLE_KEY is valid, or falls back to
+ * server-only scrypt credentials in public.auth_local_credentials (never storing passwords in public.profiles).
+ * Never resets the password once the master profile is already registered.
+ */
+export async function ensureMasterAdminProfile(): Promise<void> {
+  if (process.env.NODE_ENV === 'test') return;
+
+  if (masterBootstrapPromise) {
+    return masterBootstrapPromise;
+  }
+
+  masterBootstrapPromise = (async () => {
+    try {
+      await ensureAuthTablesExist();
+      const masterCpf = normalizeCpf(process.env.MASTER_ADMIN_CPF || MASTER_ADMIN_CPF);
+      const masterEmail = buildInternalCpfAuthEmail(masterCpf);
+      const initialPassword = process.env.MASTER_ADMIN_INITIAL_PASSWORD || 'admin01';
+
+      const [existingByCpf] = await db
+        .select()
+        .from(profiles)
+        .where(eq(profiles.cpf, masterCpf))
+        .limit(1);
+
+      if (existingByCpf) {
+        return;
+      }
+
+      let targetId = MASTER_FALLBACK_UUID;
+      let targetEmail = masterEmail;
+      let provisionedInSupabaseAuth = false;
+
+      if (isSupabaseAdminConfigured()) {
+        try {
+          const authUser = await adminEnsureSupabaseUser({
+            email: masterEmail,
+            initialPassword,
+            nomeCompleto: 'Administrador Master CIOSP',
+            cpf: masterCpf,
+            matriculaFuncional: '000000',
+          });
+          if (authUser) {
+            targetId = authUser.id;
+            targetEmail = authUser.email.toLowerCase();
+            provisionedInSupabaseAuth = true;
+          }
+        } catch {
+          // Fall back cleanly to server-side scrypt credentials in preview
+        }
+      }
+
+      const now = new Date();
+      await db
+        .insert(profiles)
+        .values({
+          id: targetId,
+          nomeCompleto: 'Administrador Master CIOSP',
+          cpf: masterCpf,
+          email: targetEmail,
+          matriculaFuncional: '000000',
+          postoGraduacao: 'Master',
+          unidadeLotacao: 'CIOSP Central',
+          perfilAcesso: 'ADMINISTRADOR',
+          status: 'ATIVO',
+          mustChangePassword: false,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: profiles.id,
+          set: {
+            cpf: masterCpf,
+            perfilAcesso: 'ADMINISTRADOR',
+            status: 'ATIVO',
+            mustChangePassword: false,
+            updatedAt: now,
+          },
+        });
+
+      if (!provisionedInSupabaseAuth) {
+        await setLocalPasswordHash(targetId, initialPassword);
+      }
+    } catch (err) {
+      console.error('Error ensuring master admin profile:', err);
+      masterBootstrapPromise = null;
+    }
+  })();
+
+  return masterBootstrapPromise;
 }
 
 export async function getProfileById(id: string): Promise<UserProfile | null> {

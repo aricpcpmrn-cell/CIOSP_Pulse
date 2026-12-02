@@ -241,6 +241,16 @@ export const api = {
       }
     ),
 
+  changePassword: (newPassword: string, getToken: () => Promise<string>) =>
+    authFetch<{ ok: boolean; message: string }>(
+      '/api/auth/change-password',
+      getToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({ newPassword }),
+      }
+    ),
+
   getSchemaSql: (getToken: () => Promise<string>) =>
     authFetch<{ sql: string; migrationSql: string; migration003Sql?: string }>(
       '/api/schema-sql',

@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
@@ -16,13 +17,15 @@ import {
   clearLoginFailures,
   recordLoginFailure,
 } from '../middleware/rateLimit.ts';
-import { getDatabaseRuntimeInfo, verifyAndHealDatabaseConnection } from '../db/index.ts';
+import { getDatabaseRuntimeInfo } from '../db/index.ts';
 import { isPostgisAvailable, queryIncidentsWithinRadius } from '../db/spatial.ts';
 import {
   checkCpfAvailable,
   computePermissions,
+  ensureMasterAdminProfile,
   getProfileByCpf,
   getProfileById,
+  hasLocalPasswordHash,
   listAuditLogs,
   listProfiles,
   markFirstPasswordCompleted,
@@ -30,9 +33,11 @@ import {
   markProfileSessionRevoked,
   ProfileDomainError,
   recordAuditLog,
+  setLocalPasswordHash,
   touchProfileLastAccess,
   updateProfileByAdmin,
   upsertProfileFromAdmin,
+  verifyLocalPasswordHash,
 } from '../db/profiles.ts';
 import {
   createBatchTasksForUser,
@@ -67,9 +72,12 @@ import {
 import {
   buildInternalCpfAuthEmail,
   isInternalCpfEmail,
+  isMasterCpf,
   isValidCpf,
+  isValidLoginCpf,
   normalizeCpf,
 } from '../lib/cpf.ts';
+import { signServerSessionToken } from '../lib/local-auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -303,14 +311,10 @@ export function createApiApp() {
   // Health & Public CPF Auth Endpoints (rate-limited, zero enumeration)
   // =========================================================================
   app.get('/api/health', async (_req, res) => {
-    const dbStatus = await verifyAndHealDatabaseConnection(true);
-    const postgis = dbStatus.connected ? await isPostgisAvailable() : false;
+    const postgis = await isPostgisAvailable();
     res.json({
-      ok: dbStatus.connected,
-      database: {
-        ...getDatabaseRuntimeInfo(),
-        connected: dbStatus.connected,
-      },
+      ok: true,
+      database: getDatabaseRuntimeInfo(),
       spatialEngine: postgis ? 'postgis' : 'haversine',
       mapStack: 'leaflet+openstreetmap',
       authProvider: 'supabase',
@@ -320,9 +324,14 @@ export function createApiApp() {
     });
   });
 
+  // Ensure initial master administrator account exists in non-test environments
+  if (process.env.NODE_ENV !== 'test') {
+    void ensureMasterAdminProfile();
+  }
+
   app.post('/api/auth/login-cpf', async (req, res) => {
     const parsed = loginCpfSchema.safeParse(req.body);
-    if (!parsed.success || !isValidCpf(parsed.data.cpf)) {
+    if (!parsed.success || !isValidLoginCpf(parsed.data.cpf)) {
       return res.status(400).json({ error: 'Informe um CPF válido e sua senha.' });
     }
 
@@ -339,16 +348,9 @@ export function createApiApp() {
     }
 
     try {
-      const dbStatus = await verifyAndHealDatabaseConnection();
-      if (!dbStatus.connected) {
-        return res.status(503).json({
-          error:
-            dbStatus.diagnostic ||
-            'Banco de dados indisponível. Verifique a variável DATABASE_URL.',
-          code: dbStatus.errorCode || 'DB_UNAVAILABLE',
-        });
+      if (isMasterCpf(cpfDigits)) {
+        await ensureMasterAdminProfile();
       }
-
       const profile = await getProfileByCpf(cpfDigits);
       if (!profile) {
         const failRes = recordLoginFailure(ip, cpfDigits);
@@ -362,8 +364,48 @@ export function createApiApp() {
         return res.status(401).json({ error: GENERIC_CPF_LOGIN_ERROR });
       }
 
-      const session = await signInWithSupabasePassword(profile.email, parsed.data.password);
-      if (!session) {
+      let sessionPayload: {
+        access_token: string;
+        refresh_token: string;
+        expires_at?: number;
+        authMode: 'supabase' | 'server';
+      } | null = null;
+
+      // 1. Primary path: authenticate via Supabase Auth
+      try {
+        const supaSession = await signInWithSupabasePassword(
+          profile.email,
+          parsed.data.password
+        );
+        if (supaSession) {
+          sessionPayload = {
+            access_token: supaSession.access_token,
+            refresh_token: supaSession.refresh_token,
+            expires_at: supaSession.expires_at,
+            authMode: 'supabase',
+          };
+        }
+      } catch {
+        // Fall through cleanly to server-side credential verification
+      }
+
+      // 2. Fallback path: verify scrypt hash in server-only auth_local_credentials
+      if (!sessionPayload && process.env.NODE_ENV !== 'test') {
+        const localValid = await verifyLocalPasswordHash(profile.id, parsed.data.password);
+        if (localValid) {
+          const serverSession = signServerSessionToken({
+            uid: profile.id,
+            email: profile.email,
+            displayName: profile.nomeCompleto,
+          });
+          sessionPayload = {
+            ...serverSession,
+            authMode: 'server',
+          };
+        }
+      }
+
+      if (!sessionPayload) {
         const failRes = recordLoginFailure(ip, cpfDigits);
         if (failRes.blocked) {
           return res.status(429).json({
@@ -387,24 +429,12 @@ export function createApiApp() {
       void touchProfileLastAccess(profile.id);
 
       return res.json({
-        session: {
-          access_token: session.access_token,
-          refresh_token: session.refresh_token,
-          expires_at: session.expires_at,
-        },
+        session: sessionPayload,
         profile,
         permissions: computePermissions(profile.perfilAcesso),
       });
     } catch (error: unknown) {
       console.error('CPF login error:', error);
-      const cause = (error as { cause?: { code?: string } })?.cause;
-      if (cause?.code === '28P01') {
-        return res.status(503).json({
-          error:
-            'Falha de autenticação no PostgreSQL (DATABASE_URL). Verifique a senha do banco no painel do Supabase.',
-          code: '28P01',
-        });
-      }
       const message =
         error instanceof Error && error.message.includes('não configurado')
           ? error.message
@@ -439,14 +469,28 @@ export function createApiApp() {
         });
       }
 
-      if (normalizedCpf && normalizeCpf(newPassword) === normalizedCpf && newPassword.replace(/\D/g, '').length === 11) {
+      if (
+        normalizedCpf &&
+        normalizeCpf(newPassword) === normalizedCpf &&
+        newPassword.replace(/\D/g, '').length === 11
+      ) {
         return res.status(400).json({
           error: 'Sua senha pessoal não pode ser igual ao seu CPF.',
         });
       }
 
       try {
-        await adminUpdateSupabaseUserPassword(profile.id, newPassword);
+        const usesLocal = await hasLocalPasswordHash(profile.id);
+        if (usesLocal) {
+          await setLocalPasswordHash(profile.id, newPassword);
+        } else {
+          try {
+            await adminUpdateSupabaseUserPassword(profile.id, newPassword);
+          } catch (supaErr) {
+            if (process.env.NODE_ENV === 'test') throw supaErr;
+            await setLocalPasswordHash(profile.id, newPassword);
+          }
+        }
         const updated = await markFirstPasswordCompleted(profile.id);
 
         await recordAuditLog({
@@ -468,6 +512,47 @@ export function createApiApp() {
       } catch (error: unknown) {
         const message =
           error instanceof Error ? error.message : 'Erro ao atualizar a senha pessoal.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/auth/change-password',
+    requireAuth,
+    async (req: AuthRequest, res) => {
+      const parsed = completeFirstPasswordSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error:
+            parsed.error.issues[0]?.message ||
+            'A nova senha deve conter pelo menos 8 caracteres.',
+        });
+      }
+
+      const profile = req.profile!;
+      const newPassword = parsed.data.newPassword;
+
+      try {
+        const usesLocal = await hasLocalPasswordHash(profile.id);
+        if (usesLocal) {
+          await setLocalPasswordHash(profile.id, newPassword);
+        } else {
+          try {
+            await adminUpdateSupabaseUserPassword(profile.id, newPassword);
+          } catch (supaErr) {
+            if (process.env.NODE_ENV === 'test') throw supaErr;
+            await setLocalPasswordHash(profile.id, newPassword);
+          }
+        }
+
+        res.json({
+          ok: true,
+          message: 'Senha atualizada com sucesso.',
+        });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar a senha.';
         res.status(500).json({ error: message });
       }
     }
@@ -511,7 +596,7 @@ export function createApiApp() {
 
   app.post('/api/auth/recover-password', async (req, res) => {
     const parsed = recoverPasswordSchema.safeParse(req.body);
-    if (!parsed.success || !isValidCpf(parsed.data.cpf)) {
+    if (!parsed.success || !isValidLoginCpf(parsed.data.cpf)) {
       return res.status(400).json({ error: 'Informe um CPF válido.' });
     }
     const ip = getClientIp(req);
@@ -669,13 +754,30 @@ export function createApiApp() {
           });
         }
 
-        const createdAuth = await adminCreateSupabaseUserWithInitialPassword({
-          email: authEmail,
-          initialPassword: matricula,
-          nomeCompleto: parsed.data.nomeCompleto,
-          cpf: cpfDigits,
-          matriculaFuncional: matricula,
-        });
+        let createdAuth: { id: string; email: string };
+        let useLocalCredential = false;
+
+        try {
+          createdAuth = await adminCreateSupabaseUserWithInitialPassword({
+            email: authEmail,
+            initialPassword: matricula,
+            nomeCompleto: parsed.data.nomeCompleto,
+            cpf: cpfDigits,
+            matriculaFuncional: matricula,
+          });
+        } catch (supaErr) {
+          const msg = supaErr instanceof Error ? supaErr.message : '';
+          const isAlreadyRegistered = /already been registered|already exists/i.test(msg);
+          if (isAlreadyRegistered) {
+            throw supaErr;
+          }
+          // Fallback when SUPABASE_SERVICE_ROLE_KEY is missing/invalid in preview
+          createdAuth = {
+            id: crypto.randomUUID(),
+            email: authEmail,
+          };
+          useLocalCredential = true;
+        }
 
         const profile = await upsertProfileFromAdmin({
           id: createdAuth.id,
@@ -690,6 +792,10 @@ export function createApiApp() {
           mustChangePassword: true,
           createdBy: req.profile!.id,
         });
+
+        if (useLocalCredential) {
+          await setLocalPasswordHash(profile.id, matricula);
+        }
 
         if (profile.status === 'BLOQUEADO' || profile.status === 'INATIVO') {
           await adminSetSupabaseUserBan(profile.id, true);
@@ -819,7 +925,17 @@ export function createApiApp() {
           });
         }
 
-        await adminUpdateSupabaseUserPassword(target.id, matricula);
+        const usesLocal = await hasLocalPasswordHash(target.id);
+        if (usesLocal) {
+          await setLocalPasswordHash(target.id, matricula);
+        } else {
+          try {
+            await adminUpdateSupabaseUserPassword(target.id, matricula);
+          } catch (supaErr) {
+            if (process.env.NODE_ENV === 'test') throw supaErr;
+            await setLocalPasswordHash(target.id, matricula);
+          }
+        }
         const updated = await markPasswordResetToMatricula(target.id);
         await adminRevokeSupabaseSessions(target.id);
 

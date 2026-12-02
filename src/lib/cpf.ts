@@ -14,6 +14,12 @@ export function formatCpf(value: string | null | undefined): string {
   return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9, 11)}`;
 }
 
+export const MASTER_ADMIN_CPF = '00000000000';
+
+export function isMasterCpf(value: string | null | undefined): boolean {
+  return normalizeCpf(value) === MASTER_ADMIN_CPF;
+}
+
 export function isValidCpf(value: string | null | undefined): boolean {
   const digits = normalizeCpf(value);
   if (digits.length !== 11) return false;
@@ -34,6 +40,10 @@ export function isValidCpf(value: string | null | undefined): boolean {
   remainder = (sum * 10) % 11;
   if (remainder === 10) remainder = 0;
   return remainder === Number(digits[10]);
+}
+
+export function isValidLoginCpf(value: string | null | undefined): boolean {
+  return isMasterCpf(value) || isValidCpf(value);
 }
 
 export function buildInternalCpfAuthEmail(cpfDigits: string): string {
