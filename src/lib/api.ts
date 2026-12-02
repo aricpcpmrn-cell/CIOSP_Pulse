@@ -53,6 +53,22 @@ export class ApiHttpError extends Error {
   }
 }
 
+function buildNonJsonHttpErrorMessage(status: number, rawBody: string): string {
+  const trimmed = rawBody.trim().toLowerCase();
+  const isHtml = trimmed.startsWith('<!doctype') || trimmed.startsWith('<html') || trimmed.startsWith('<');
+
+  if (status === 413) {
+    return 'O arquivo enviado excede o limite aceito pelo servidor (4,5 MB em ambiente Vercel serverless ou 25 MB no servidor local). Reduza o tamanho do arquivo ou divida o relatório em períodos menores.';
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return 'O servidor demorou para responder ou está reiniciando. Aguarde alguns segundos e tente novamente.';
+  }
+  if (isHtml) {
+    return 'A resposta da API retornou uma página HTML em vez de dados JSON. Recarregue a página e tente importar novamente.';
+  }
+  return `Erro HTTP ${status}`;
+}
+
 async function authFetch<T>(
   url: string,
   getToken: () => Promise<string>,
@@ -61,30 +77,104 @@ async function authFetch<T>(
   const token = await getToken();
   const headers = new Headers(options.headers);
   headers.set('Authorization', `Bearer ${token}`);
+  if (!headers.has('Accept')) {
+    headers.set('Accept', 'application/json');
+  }
 
-  if (options.body && !(options.body instanceof FormData)) {
+  const isBinaryOrForm =
+    options.body instanceof FormData ||
+    options.body instanceof Blob ||
+    options.body instanceof ArrayBuffer ||
+    ArrayBuffer.isView(options.body);
+
+  if (options.body && !isBinaryOrForm && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
   const res = await fetch(url, {
+    credentials: 'include',
     ...options,
     headers,
   });
 
-  if (!res.ok) {
-    let errorMsg = `Erro HTTP ${res.status}`;
-    let code: string | undefined;
+  const rawText = await res.text();
+  let parsedJson: unknown = null;
+  let isValidJson = false;
+
+  if (rawText.trim().length > 0) {
     try {
-      const errBody = (await res.json()) as { error?: string; code?: string };
-      if (errBody.error) errorMsg = errBody.error;
-      if (errBody.code) code = errBody.code;
+      parsedJson = JSON.parse(rawText);
+      isValidJson = true;
     } catch {
-      // keep default status message
+      isValidJson = false;
     }
-    throw new ApiHttpError(res.status, errorMsg, code);
   }
 
-  return res.json() as Promise<T>;
+  if (!res.ok) {
+    if (isValidJson && parsedJson && typeof parsedJson === 'object') {
+      const errBody = parsedJson as { error?: string; code?: string };
+      throw new ApiHttpError(
+        res.status,
+        errBody.error || `Erro HTTP ${res.status}`,
+        errBody.code
+      );
+    }
+    throw new ApiHttpError(
+      res.status,
+      buildNonJsonHttpErrorMessage(res.status, rawText),
+      res.status === 413 ? 'PAYLOAD_TOO_LARGE' : 'NON_JSON_HTTP_ERROR'
+    );
+  }
+
+  if (!rawText.trim()) {
+    return {} as T;
+  }
+
+  if (!isValidJson) {
+    throw new ApiHttpError(
+      res.status,
+      buildNonJsonHttpErrorMessage(res.status, rawText),
+      'NON_JSON_RESPONSE'
+    );
+  }
+
+  return parsedJson as T;
+}
+
+async function tryGzipCompressFile(
+  file: File
+): Promise<{ blob: Blob; encoding: 'gzip' | 'identity' }> {
+  if (typeof CompressionStream === 'undefined') {
+    return { blob: file, encoding: 'identity' };
+  }
+  try {
+    const compressedStream = file.stream().pipeThrough(new CompressionStream('gzip'));
+    const compressedBlob = await new Response(compressedStream).blob();
+    if (compressedBlob.size > 0 && compressedBlob.size < file.size) {
+      return { blob: compressedBlob, encoding: 'gzip' };
+    }
+  } catch {
+    // Fallback to uncompressed upload if browser CompressionStream fails
+  }
+  return { blob: file, encoding: 'identity' };
+}
+
+async function uploadReportRaw(
+  file: File,
+  getToken: () => Promise<string>,
+  allowExternalAi: boolean
+): Promise<ReportDetail> {
+  const { blob, encoding } = await tryGzipCompressFile(file);
+  return authFetch<ReportDetail>('/api/reports/upload-raw', getToken, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'X-File-Name': encodeURIComponent(file.name),
+      'X-File-Encoding': encoding,
+      'X-Allow-External-Ai': allowExternalAi ? 'true' : 'false',
+    },
+    body: blob,
+  });
 }
 
 export const api = {
@@ -97,18 +187,36 @@ export const api = {
   getReport: (id: number, getToken: () => Promise<string>) =>
     authFetch<ReportDetail>(`/api/reports/${id}`, getToken),
 
-  uploadReport: (
+  uploadReport: async (
     file: File,
     getToken: () => Promise<string>,
     allowExternalAi = false
-  ) => {
+  ): Promise<ReportDetail> => {
+    // For larger files (> 3.5 MB), prefer compressed raw binary upload to stay within serverless payload limits
+    if (file.size > 3.5 * 1024 * 1024) {
+      return uploadReportRaw(file, getToken, allowExternalAi);
+    }
+
     const formData = new FormData();
     formData.append('file', file);
     formData.append('allowExternalAi', allowExternalAi ? 'true' : 'false');
-    return authFetch<ReportDetail>('/api/reports/upload', getToken, {
-      method: 'POST',
-      body: formData,
-    });
+
+    try {
+      return await authFetch<ReportDetail>('/api/reports/upload', getToken, {
+        method: 'POST',
+        body: formData,
+      });
+    } catch (err: unknown) {
+      if (
+        err instanceof ApiHttpError &&
+        (err.code === 'NON_JSON_RESPONSE' ||
+          err.code === 'NON_JSON_HTTP_ERROR' ||
+          err.status === 413)
+      ) {
+        return uploadReportRaw(file, getToken, allowExternalAi);
+      }
+      throw err;
+    }
   },
 
   importSampleReport: (getToken: () => Promise<string>, allowExternalAi = false) =>

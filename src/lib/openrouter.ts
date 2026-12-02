@@ -133,6 +133,66 @@ function buildDeterministicAnalysis(input: AnalysisInput, reasonSuffix?: string)
   };
 }
 
+interface OpenRouterChoiceMessage {
+  content?: string | Array<{ type?: string; text?: string }> | null;
+  reasoning?: string | null;
+  reasoning_content?: string | null;
+}
+
+interface OpenRouterCompletionResponse {
+  model?: string;
+  choices?: Array<{
+    finish_reason?: string | null;
+    message?: OpenRouterChoiceMessage;
+  }>;
+}
+
+function extractTextFromMessage(message?: OpenRouterChoiceMessage): string {
+  if (!message) return '';
+
+  if (typeof message.content === 'string' && message.content.trim().length > 0) {
+    return message.content.trim();
+  }
+
+  if (Array.isArray(message.content)) {
+    const joined = message.content
+      .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+      .join('\n')
+      .trim();
+    if (joined.length > 0) return joined;
+  }
+
+  // Some reasoning models emit the JSON block inside reasoning/reasoning_content when max_tokens is tight
+  const reasoningFallback =
+    (typeof message.reasoning === 'string' && message.reasoning.trim()) ||
+    (typeof message.reasoning_content === 'string' && message.reasoning_content.trim()) ||
+    '';
+
+  if (reasoningFallback.includes('{') && reasoningFallback.includes('}')) {
+    return reasoningFallback;
+  }
+
+  return '';
+}
+
+async function sendOpenRouterRequest(
+  apiKey: string,
+  payload: Record<string, unknown>
+): Promise<Response> {
+  return fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'HTTP-Referer': process.env.APP_URL || 'https://ciosp-pulse.vercel.app',
+      'X-Title': 'CIOSP Pulse Operational Intelligence',
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(45_000),
+  });
+}
+
 async function callOpenRouterModel(
   apiKey: string,
   model: string,
@@ -140,7 +200,7 @@ async function callOpenRouterModel(
 ): Promise<AnalysisResult> {
   const systemPrompt = `Você é um analista sênior de inteligência policial e gestão operacional do CIOSP (Central Integrada de Operações de Segurança Pública).
 Sua tarefa é analisar os dados estruturados de um Relatório de Serviço Policial e produzir um resumo executivo rigoroso, objetivo e acionável em português do Brasil.
-Responda APENAS com um objeto JSON válido (sem blocos markdown extras) seguindo exatamente esta estrutura:
+Responda APENAS com um objeto JSON válido (sem blocos markdown extras e sem texto fora do JSON) seguindo exatamente esta estrutura:
 {
   "aiSummary": "Parágrafo executivo denso (4 a 6 frases) sintetizando o volume do plantão, taxa de despacho, ocorrências mais graves, tendências criminais e eficiência operacional.",
   "aiKeyInsights": ["Insight 1 com dados numéricos exatos", "Insight 2", "Insight 3", "Insight 4", "Insight 5"],
@@ -183,39 +243,49 @@ Responda APENAS com um objeto JSON válido (sem blocos markdown extras) seguindo
     })),
   };
 
-  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': process.env.APP_URL || 'https://ciosp-pulse.vercel.app',
-      'X-Title': 'CIOSP Pulse Operational Intelligence',
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0.25,
-      max_tokens: 2200,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        {
-          role: 'user',
-          content: `Analise o relatório policial abaixo e retorne apenas o JSON solicitado:\n${JSON.stringify(compactPayload)}`,
-        },
-      ],
-    }),
+  const basePayload: Record<string, unknown> = {
+    model,
+    temperature: 0.25,
+    max_tokens: 4096,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      {
+        role: 'user',
+        content: `Analise o relatório policial abaixo e retorne apenas o JSON solicitado:\n${JSON.stringify(compactPayload)}`,
+      },
+    ],
+  };
+
+  // Limit reasoning effort on thinking models (e.g. Nemotron 3 Ultra) so tokens are reserved for the JSON output
+  let response = await sendOpenRouterRequest(apiKey, {
+    ...basePayload,
+    reasoning: { effort: 'low', exclude: true },
   });
+
+  // If the upstream provider does not support the `reasoning` parameter, retry once with standard fields
+  if (response.status === 400) {
+    const errText = await response.text().catch(() => '');
+    if (/reasoning/i.test(errText)) {
+      response = await sendOpenRouterRequest(apiKey, basePayload);
+    } else {
+      throw new Error(`OpenRouter HTTP 400: ${errText.slice(0, 200)}`);
+    }
+  }
 
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
     throw new Error(`OpenRouter HTTP ${response.status}: ${errText.slice(0, 200)}`);
   }
 
-  const json = (await response.json()) as {
-    model?: string;
-    choices?: Array<{ message?: { content?: string } }>;
-  };
+  const rawBody = await response.text();
+  let json: OpenRouterCompletionResponse;
+  try {
+    json = JSON.parse(rawBody) as OpenRouterCompletionResponse;
+  } catch {
+    throw new Error('Resposta inválida (não-JSON) recebida do OpenRouter.');
+  }
 
-  const content = json.choices?.[0]?.message?.content?.trim();
+  const content = extractTextFromMessage(json.choices?.[0]?.message);
   if (!content) {
     throw new Error('Resposta vazia do modelo OpenRouter.');
   }
@@ -344,14 +414,13 @@ export async function analyzePoliceReportWithNemotron(
     const modelId = candidates[i];
     try {
       return await callOpenRouterModel(apiKey, modelId, input);
-    } catch (err) {
-      const label = i === 0 ? 'Primary' : `Fallback #${i}`;
-      console.error(`${label} OpenRouter call failed (${modelId}):`, err);
+    } catch {
+      // Gracefully try next fallback candidate or local deterministic analysis
     }
   }
 
   return buildDeterministicAnalysis(
     input,
-    'Fallback automático — verifique créditos ou chave OPENROUTER_API_KEY'
+    'Fallback automático — modelo OpenRouter indisponível no momento'
   );
 }

@@ -1,5 +1,6 @@
 import express from 'express';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import fs from 'fs';
 import path from 'path';
 import multer from 'multer';
@@ -1140,6 +1141,62 @@ export function createApiApp() {
     }
   });
 
+  async function processUploadedReportBuffer(
+    req: AuthRequest,
+    res: express.Response,
+    fileBuffer: Buffer,
+    originalName: string,
+    allowExternalAi: boolean
+  ) {
+    const safeFileName = path.basename(originalName || 'relatorio.pdf');
+    const lowerName = safeFileName.toLowerCase();
+    const isSupported = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+    if (!isSupported) {
+      return res.status(400).json({
+        error: 'Formatos suportados: PDF (.pdf), CSV (.csv) e Excel (.xlsx, .xls).',
+      });
+    }
+
+    const isSpreadsheet =
+      lowerName.endsWith('.csv') ||
+      lowerName.endsWith('.xlsx') ||
+      lowerName.endsWith('.xls');
+
+    const parsed = isSpreadsheet
+      ? await parseCiospSpreadsheet(fileBuffer, safeFileName)
+      : await parseCiospPdf(fileBuffer, safeFileName);
+
+    const analysis = await analyzePoliceReportWithNemotron(
+      buildAnalysisInputFromParsed(parsed),
+      { allowExternalAi }
+    );
+
+    const created = await createFullReport({
+      userId: req.dbUser!.id,
+      fileName: safeFileName,
+      ...parsed,
+      ...analysis,
+    });
+
+    await recordAuditLog({
+      actorProfileId: req.profile!.id,
+      actorEmail: req.profile!.email,
+      actorRole: req.profile!.perfilAcesso,
+      action: 'REPORT_IMPORT',
+      targetType: 'report',
+      targetId: String(created.id),
+      details: {
+        fileName: safeFileName,
+        incidentsCount: parsed.incidents.length,
+        aiModelUsed: analysis.aiModelUsed,
+      },
+      ipAddress: getClientIp(req),
+    });
+
+    const detail = await getReportDetailForUser(created.id, req.dbUser!.id);
+    return res.status(201).json(detail);
+  }
+
   app.post(
     '/api/reports/upload',
     requireAuth,
@@ -1147,6 +1204,11 @@ export function createApiApp() {
     (req, res, next) => {
       upload.single('file')(req, res, (err) => {
         if (err) {
+          if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+            return res.status(413).json({
+              error: 'O arquivo excede o limite de 25 MB.',
+            });
+          }
           return res.status(400).json({
             error: err instanceof Error ? err.message : 'Falha no upload do arquivo.',
           });
@@ -1160,51 +1222,70 @@ export function createApiApp() {
           return res.status(400).json({ error: 'Nenhum arquivo enviado.' });
         }
 
-        const safeFileName = path.basename(req.file.originalname || 'relatorio.pdf');
-        const lowerName = safeFileName.toLowerCase();
-        const isSpreadsheet =
-          lowerName.endsWith('.csv') ||
-          lowerName.endsWith('.xlsx') ||
-          lowerName.endsWith('.xls');
-
         const allowExternalAi =
           req.body?.allowExternalAi === 'true' || req.body?.allowExternalAi === true;
 
-        const parsed = isSpreadsheet
-          ? await parseCiospSpreadsheet(req.file.buffer, safeFileName)
-          : await parseCiospPdf(req.file.buffer, safeFileName);
-
-        const analysis = await analyzePoliceReportWithNemotron(
-          buildAnalysisInputFromParsed(parsed),
-          { allowExternalAi }
+        return await processUploadedReportBuffer(
+          req,
+          res,
+          req.file.buffer,
+          req.file.originalname || 'relatorio.pdf',
+          allowExternalAi
         );
-
-        const created = await createFullReport({
-          userId: req.dbUser!.id,
-          fileName: safeFileName,
-          ...parsed,
-          ...analysis,
-        });
-
-        await recordAuditLog({
-          actorProfileId: req.profile!.id,
-          actorEmail: req.profile!.email,
-          actorRole: req.profile!.perfilAcesso,
-          action: 'REPORT_IMPORT',
-          targetType: 'report',
-          targetId: String(created.id),
-          details: {
-            fileName: safeFileName,
-            incidentsCount: parsed.incidents.length,
-            aiModelUsed: analysis.aiModelUsed,
-          },
-          ipAddress: getClientIp(req),
-        });
-
-        const detail = await getReportDetailForUser(created.id, req.dbUser!.id);
-        res.status(201).json(detail);
       } catch (error: unknown) {
         console.error('Error processing uploaded report:', error);
+        const message =
+          error instanceof Error ? error.message : 'Erro ao processar arquivo.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/reports/upload-raw',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    express.raw({ type: 'application/octet-stream', limit: '25mb' }),
+    async (req: AuthRequest, res) => {
+      try {
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+          return res.status(400).json({ error: 'Nenhum arquivo enviado.' });
+        }
+
+        const rawNameHeader = req.headers['x-file-name'];
+        let originalName = 'relatorio.pdf';
+        if (typeof rawNameHeader === 'string' && rawNameHeader.trim()) {
+          try {
+            originalName = decodeURIComponent(rawNameHeader.trim());
+          } catch {
+            originalName = rawNameHeader.trim();
+          }
+        }
+
+        const encodingHeader = String(req.headers['x-file-encoding'] || 'identity').toLowerCase();
+        let fileBuffer: Buffer = req.body;
+        if (encodingHeader === 'gzip') {
+          try {
+            fileBuffer = zlib.gunzipSync(req.body, { maxOutputLength: 30 * 1024 * 1024 });
+          } catch {
+            return res.status(400).json({
+              error: 'Falha ao descompactar o arquivo enviado (gzip inválido ou excede 30 MB).',
+            });
+          }
+        }
+
+        const allowExternalAi =
+          String(req.headers['x-allow-external-ai'] || '').toLowerCase() === 'true';
+
+        return await processUploadedReportBuffer(
+          req,
+          res,
+          fileBuffer,
+          originalName,
+          allowExternalAi
+        );
+      } catch (error: unknown) {
+        console.error('Error processing raw uploaded report:', error);
         const message =
           error instanceof Error ? error.message : 'Erro ao processar arquivo.';
         res.status(500).json({ error: message });
@@ -1568,6 +1649,50 @@ export function createApiApp() {
         const message = error instanceof Error ? error.message : 'Erro ao excluir tarefa.';
         res.status(500).json({ error: message });
       }
+    }
+  );
+
+  // Prevent any unmatched /api/* request from falling through to Vite/SPA index.html
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Rota da API não encontrada.' });
+  });
+
+  // Always return JSON for Express/body-parser/multer errors on /api/* routes (never HTML)
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (!req.path.startsWith('/api')) {
+        return next(err);
+      }
+      if (res.headersSent) {
+        return next(err);
+      }
+      const errObj = err as { type?: string; status?: number; code?: string; message?: string };
+      if (
+        errObj?.type === 'entity.too.large' ||
+        errObj?.status === 413 ||
+        errObj?.code === 'LIMIT_FILE_SIZE'
+      ) {
+        return res.status(413).json({
+          error: 'O arquivo ou payload enviado excede o limite de tamanho permitido.',
+        });
+      }
+      if (errObj?.type === 'entity.parse.failed' || errObj?.status === 400) {
+        return res.status(400).json({
+          error: 'Requisição malformada. Verifique os dados enviados.',
+        });
+      }
+      console.error('Unhandled API error:', err);
+      return res.status(500).json({
+        error:
+          err instanceof Error && err.message
+            ? err.message
+            : 'Erro interno ao processar requisição da API.',
+      });
     }
   );
 

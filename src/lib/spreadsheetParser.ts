@@ -202,8 +202,11 @@ async function readRowsFromBuffer(
   const lower = fileName.toLowerCase();
 
   if (lower.endsWith('.csv')) {
-    const utf8 = buffer.toString('utf-8');
-    const matrix = parseCsvMatrix(utf8);
+    let text = buffer.toString('utf-8');
+    if (text.includes('\uFFFD')) {
+      text = buffer.toString('latin1');
+    }
+    const matrix = parseCsvMatrix(text);
     if (matrix.length < 2) {
       throw new Error('Arquivo CSV sem linhas de dados.');
     }

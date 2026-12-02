@@ -141,12 +141,14 @@ export async function createFullReport(payload: CreateReportPayload) {
       }
 
       if (payload.vehicles.length > 0) {
-        await tx.insert(reportVehicles).values(
-          payload.vehicles.map((v) => ({
+        const vehicleChunkSize = 100;
+        for (let i = 0; i < payload.vehicles.length; i += vehicleChunkSize) {
+          const chunk = payload.vehicles.slice(i, i + vehicleChunkSize).map((v) => ({
             ...v,
             reportId,
-          }))
-        );
+          }));
+          await tx.insert(reportVehicles).values(chunk);
+        }
       }
 
       if (payload.statistics.length > 0) {
