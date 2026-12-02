@@ -1,0 +1,6 @@
+{
+  "name": "CIOSP Pulse",
+  "description": "Plataforma de inteligência operacional, análise de relatórios policiais em PDF com IA (NVIDIA Nemotron 3 Ultra via OpenRouter) e gestão de tarefas de produtividade.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
