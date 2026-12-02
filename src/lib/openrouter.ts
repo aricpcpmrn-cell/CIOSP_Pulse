@@ -308,14 +308,28 @@ export function resolveOpenRouterModel(raw?: string | null): string {
   return DEFAULT_OPENROUTER_MODEL;
 }
 
+export function isExternalAiAuthorized(): boolean {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  const authorized = process.env.OPENROUTER_AI_AUTHORIZED?.trim().toLowerCase() === 'true';
+  return Boolean(apiKey && authorized);
+}
+
 export async function analyzePoliceReportWithNemotron(
-  input: AnalysisInput
+  input: AnalysisInput,
+  options?: { allowExternalAi?: boolean }
 ): Promise<AnalysisResult> {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   const primaryModel = resolveOpenRouterModel(process.env.OPENROUTER_MODEL);
 
   if (!apiKey) {
     return buildDeterministicAnalysis(input);
+  }
+
+  if (!isExternalAiAuthorized() || options?.allowExternalAi === false) {
+    return buildDeterministicAnalysis(
+      input,
+      'Sigilo operacional preservado — envio à IA externa requer autorização institucional (OPENROUTER_AI_AUTHORIZED=true)'
+    );
   }
 
   const candidates: string[] = [primaryModel];

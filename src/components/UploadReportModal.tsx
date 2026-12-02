@@ -3,8 +3,9 @@ import { FileSpreadsheet, FileText, FileUp, Loader2, Sparkles, X } from 'lucide-
 
 interface UploadReportModalProps {
   isOpen: boolean;
+  aiAuthorized?: boolean;
   onClose: () => void;
-  onUploadFile: (file: File) => Promise<void>;
+  onUploadFile: (file: File, allowExternalAi: boolean) => Promise<void>;
   onImportSample: () => Promise<void>;
 }
 
@@ -12,12 +13,14 @@ const ACCEPTED_EXTS = ['.pdf', '.csv', '.xlsx', '.xls'];
 
 export function UploadReportModal({
   isOpen,
+  aiAuthorized = false,
   onClose,
   onUploadFile,
   onImportSample,
 }: UploadReportModalProps) {
   const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [allowExternalAi, setAllowExternalAi] = useState(false);
   const [busyMode, setBusyMode] = useState<'upload' | 'sample' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -61,8 +64,9 @@ export function UploadReportModal({
     setError(null);
     setBusyMode('upload');
     try {
-      await onUploadFile(selectedFile);
+      await onUploadFile(selectedFile, aiAuthorized && allowExternalAi);
       setSelectedFile(null);
+      setAllowExternalAi(false);
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Não foi possível processar o arquivo.');
@@ -197,6 +201,34 @@ export function UploadReportModal({
               </div>
             </div>
           )}
+
+          {/* Institutional AI Confidentiality Notice */}
+          <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-3 text-xs text-[#475569]">
+            {aiAuthorized ? (
+              <label className="flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={allowExternalAi}
+                  onChange={(e) => setAllowExternalAi(e.target.checked)}
+                  className="mt-0.5 rounded border-[#CBD5E1]"
+                />
+                <span>
+                  <strong className="text-[#0F172A]">
+                    Autorizar síntese via IA externa (OpenRouter) para este arquivo
+                  </strong>
+                  <span className="block text-[11px] text-[#64748B] mt-0.5">
+                    Desmarque para manter o processamento 100% local sem envio de dados policiais a serviços externos.
+                  </span>
+                </span>
+              </label>
+            ) : (
+              <p className="text-[11px] leading-relaxed">
+                <strong className="text-[#0F172A]">Sigilo operacional ativo:</strong> a síntese
+                estatística será executada localmente. Nenhum dado policial é enviado à IA externa sem
+                habilitação institucional (<span className="font-mono">OPENROUTER_AI_AUTHORIZED=true</span>).
+              </p>
+            )}
+          </div>
 
           {/* Sample Document Callout */}
           <div className="rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">

@@ -1,53 +1,84 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   Database,
   FileSearch,
   FileUp,
   Flame,
+  KeyRound,
   Loader2,
   LogOut,
   Menu,
   Printer,
+  Shield,
   Sparkles,
+  Users,
   X,
 } from 'lucide-react';
 import { useAuth } from './context/AuthContext.tsx';
 import { api } from './lib/api.ts';
 import {
-  AiConfigInfo,
   PoliceReportSummary,
   ReportDetail,
   ReportIncident,
 } from './types.ts';
 import { LoginScreen } from './components/LoginScreen.tsx';
+import { FirstLoginPasswordScreen } from './components/FirstLoginPasswordScreen.tsx';
 import { UploadReportModal } from './components/UploadReportModal.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
 import { CrimeHotspotsView } from './components/CrimeHotspotsView.tsx';
 import { PrintableReportView } from './components/PrintableReportView.tsx';
 import { IncidentsView } from './components/IncidentsView.tsx';
 import { DatabaseSchemaView } from './components/DatabaseSchemaView.tsx';
+import { UserManagementView } from './components/UserManagementView.tsx';
+import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
+import { formatCpf, isInternalCpfEmail } from './lib/cpf.ts';
 
-type ActiveTab = 'dashboard' | 'manchas' | 'impressao' | 'ocorrencias' | 'banco';
+type ActiveTab =
+  | 'dashboard'
+  | 'manchas'
+  | 'impressao'
+  | 'ocorrencias'
+  | 'usuarios'
+  | 'banco';
 
-const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof BarChart3 }> = [
+const ALL_NAV_ITEMS: Array<{
+  id: ActiveTab;
+  label: string;
+  icon: typeof BarChart3;
+  adminOnly?: boolean;
+}> = [
   { id: 'dashboard', label: 'Painel & IA', icon: BarChart3 },
   { id: 'manchas', label: 'Manchas Criminais', icon: Flame },
   { id: 'impressao', label: 'Relatório p/ Impressão', icon: Printer },
   { id: 'ocorrencias', label: 'Ocorrências', icon: FileSearch },
-  { id: 'banco', label: 'Base de Dados', icon: Database },
+  { id: 'usuarios', label: 'Gerenciamento de Usuários', icon: Users, adminOnly: true },
+  { id: 'banco', label: 'Base de Dados', icon: Database, adminOnly: true },
 ];
 
 export default function App() {
-  const { user, loading: authLoading, signOut, getToken } = useAuth();
+  const {
+    user,
+    profile,
+    permissions,
+    aiConfig,
+    loading: authLoading,
+    isPasswordRecovery,
+    mustChangePassword,
+    authError,
+    signOut,
+    getToken,
+    completeFirstPassword,
+    updatePassword,
+  } = useAuth();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
 
-  const [aiConfig, setAiConfig] = useState<AiConfigInfo | null>(null);
   const [reports, setReports] = useState<PoliceReportSummary[]>([]);
-  const [activeReportId, setActiveReportId] = useState<number | null>(null);
+  const [, setActiveReportId] = useState<number | null>(null);
   const [activeReportDetail, setActiveReportDetail] = useState<ReportDetail | null>(null);
   const [selectedIncidentId, setSelectedIncidentId] = useState<number | null>(null);
 
@@ -55,13 +86,18 @@ export default function App() {
   const [reportLoading, setReportLoading] = useState(false);
   const [sampleImporting, setSampleImporting] = useState(false);
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
-  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
 
+  const navItems = useMemo(() => {
+    const isAdmin = Boolean(permissions?.canManageUsers);
+    return ALL_NAV_ITEMS.filter((item) => !item.adminOnly || isAdmin);
+  }, [permissions?.canManageUsers]);
+
+  // If role changes or tab is admin-only for a non-admin, bounce safely to dashboard
   useEffect(() => {
-    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
-    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
-  }, []);
+    if (!navItems.some((item) => item.id === activeTab)) {
+      setActiveTab('dashboard');
+    }
+  }, [activeTab, navItems]);
 
   const showToast = useCallback((kind: 'success' | 'error', text: string) => {
     setToast({ kind, text });
@@ -91,7 +127,7 @@ export default function App() {
 
   // Initial authenticated bootstrap
   useEffect(() => {
-    if (!user) {
+    if (!user || !profile || isPasswordRecovery || mustChangePassword) {
       setReports([]);
       setActiveReportId(null);
       setActiveReportDetail(null);
@@ -101,10 +137,10 @@ export default function App() {
     let cancelled = false;
     setInitialLoading(true);
 
-    Promise.all([api.getMe(getToken), api.listReports(getToken)])
-      .then(async ([meRes, reportsRes]) => {
+    api
+      .listReports(getToken)
+      .then(async (reportsRes) => {
         if (cancelled) return;
-        setAiConfig(meRes.aiConfig);
         setReports(reportsRes.reports);
 
         if (reportsRes.reports.length > 0) {
@@ -129,10 +165,10 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [user, getToken, showToast]);
+  }, [user, profile, isPasswordRecovery, mustChangePassword, getToken, showToast]);
 
-  const handleUploadFile = async (file: File) => {
-    const created = await api.uploadReport(file, getToken);
+  const handleUploadFile = async (file: File, allowExternalAi: boolean) => {
+    const created = await api.uploadReport(file, getToken, allowExternalAi);
     setReports((prev) => [created.report, ...prev]);
     setActiveReportId(created.report.id);
     setActiveReportDetail(created);
@@ -143,10 +179,10 @@ export default function App() {
     );
   };
 
-  const handleImportSample = async () => {
+  const handleImportSample = async (allowExternalAi = false) => {
     setSampleImporting(true);
     try {
-      const created = await api.importSampleReport(getToken);
+      const created = await api.importSampleReport(getToken, allowExternalAi);
       setReports((prev) => [created.report, ...prev]);
       setActiveReportId(created.report.id);
       setActiveReportDetail(created);
@@ -168,10 +204,16 @@ export default function App() {
 
   const handleReanalyze = async (id: number) => {
     try {
-      const { report } = await api.reanalyzeReport(id, getToken);
+      const { report } = await api.reanalyzeReport(
+        id,
+        getToken,
+        Boolean(aiConfig?.authorized)
+      );
       setReports((prev) => prev.map((r) => (r.id === report.id ? report : r)));
-      setActiveReportDetail((prev) => (prev && prev.report.id === report.id ? { ...prev, report } : prev));
-      showToast('success', 'Resumo executivo atualizado com IA.');
+      setActiveReportDetail((prev) =>
+        prev && prev.report.id === report.id ? { ...prev, report } : prev
+      );
+      showToast('success', 'Resumo executivo atualizado.');
     } catch (err: unknown) {
       showToast('error', err instanceof Error ? err.message : 'Falha ao reanalisar relatório.');
     }
@@ -204,17 +246,29 @@ export default function App() {
       <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center">
         <div className="flex items-center gap-2.5 text-sm text-[#475569]">
           <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
-          Carregando sessão...
+          Validando sessão e permissões...
         </div>
       </div>
     );
   }
 
-  if (!user) {
+  if (!user || !profile || !permissions || isPasswordRecovery) {
     return <LoginScreen />;
   }
 
-  const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab)!;
+  if (mustChangePassword) {
+    return (
+      <FirstLoginPasswordScreen
+        profile={profile}
+        authError={authError}
+        onCompleteFirstPassword={completeFirstPassword}
+        onSignOut={signOut}
+      />
+    );
+  }
+
+  const activeNavMeta =
+    navItems.find((n) => n.id === activeTab) ?? navItems[0];
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] print:bg-white text-[#0F172A] flex">
@@ -228,12 +282,12 @@ export default function App() {
             <p className="font-display font-semibold text-sm text-[#0F172A] truncate">
               CIOSP Pulse
             </p>
-            <p className="text-[11px] text-[#64748B] truncate">Produtividade Policial</p>
+            <p className="text-[11px] text-[#64748B] truncate">Inteligência Policial</p>
           </div>
         </div>
 
         <nav className="flex-1 px-3 py-4 space-y-1">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
             return (
@@ -247,9 +301,9 @@ export default function App() {
                     : 'text-[#475569] hover:text-[#0F172A] hover:bg-[#F8FAFC]'
                 }`}
               >
-                <span className="flex items-center gap-2.5">
+                <span className="flex items-center gap-2.5 truncate">
                   <Icon className="w-4 h-4 shrink-0" />
-                  {item.label}
+                  <span className="truncate">{item.label}</span>
                 </span>
                 {item.id === 'ocorrencias' && activeReportDetail && (
                   <span className="font-mono text-xs tabular-nums text-[#64748B]">
@@ -262,24 +316,42 @@ export default function App() {
         </nav>
 
         {/* User Footer */}
-        <div className="p-4 border-t border-[#E2E8F0]">
-          <div className="flex items-center justify-between gap-2">
+        <div className="p-4 border-t border-[#E2E8F0] space-y-2.5">
+          <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <p className="text-xs font-medium text-[#0F172A] truncate">
-                {user.displayName ?? 'Usuário Autenticado'}
+                {profile.nomeCompleto}
               </p>
-              <p className="text-[11px] text-[#64748B] truncate">{user.email}</p>
+              <p className="text-[11px] font-mono text-[#64748B] truncate">
+                {profile.cpf
+                  ? formatCpf(profile.cpf)
+                  : !isInternalCpfEmail(profile.email)
+                    ? profile.email
+                    : 'Conta autorizada'}
+              </p>
+              <div className="mt-1.5 inline-flex items-center gap-1 rounded border border-[#E2E8F0] bg-[#F8FAFC] px-1.5 py-0.5 text-[10px] font-mono font-medium text-[#334155]">
+                <Shield className="w-2.5 h-2.5 text-[#1D4ED8]" />
+                {profile.perfilAcesso}
+              </div>
             </div>
             <button
               type="button"
               onClick={signOut}
               className="p-2 rounded-lg text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] transition-colors cursor-pointer shrink-0"
               aria-label="Sair"
-              title="Sair da conta"
+              title="Encerrar sessão"
             >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
+          <button
+            type="button"
+            onClick={() => setPasswordModalOpen(true)}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-[#F8FAFC] text-[#334155] text-xs font-medium py-1.5 px-2.5 transition-colors cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-[#64748B]" />
+            Alterar senha
+          </button>
         </div>
       </aside>
 
@@ -306,7 +378,7 @@ export default function App() {
               </button>
             </div>
             <nav className="flex-1 p-3 space-y-1">
-              {NAV_ITEMS.map((item) => {
+              {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
                 return (
@@ -327,14 +399,25 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-[#E2E8F0]">
+            <div className="p-4 border-t border-[#E2E8F0] space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setPasswordModalOpen(true);
+                }}
+                className="w-full flex items-center gap-2 text-xs font-medium text-[#334155] py-1.5"
+              >
+                <KeyRound className="w-4 h-4" />
+                Alterar senha
+              </button>
               <button
                 type="button"
                 onClick={signOut}
-                className="w-full flex items-center gap-2 text-xs font-medium text-[#475569] py-2"
+                className="w-full flex items-center gap-2 text-xs font-medium text-[#475569] py-1.5"
               >
                 <LogOut className="w-4 h-4" />
-                Sair ({user.email})
+                Sair ({profile.cpf ? formatCpf(profile.cpf) : profile.nomeCompleto})
               </button>
             </div>
           </div>
@@ -343,23 +426,6 @@ export default function App() {
 
       {/* Main Workspace */}
       <div className="flex-1 lg:pl-[248px] print:pl-0 flex flex-col min-w-0">
-        {mapsQuotaExceeded && (
-          <div className="print:hidden bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
-            <span>
-              Google Maps Platform quota reached. If you are the app owner, visit{' '}
-              <a
-                href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline font-semibold text-amber-950 hover:text-amber-800"
-              >
-                maps developer site
-              </a>{' '}
-              for instructions to update your account.
-            </span>
-          </div>
-        )}
-
         {/* Contextual Top Bar */}
         <header className="print:hidden sticky top-0 z-20 h-16 bg-white/95 backdrop-blur-xs border-b border-[#E2E8F0] px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
@@ -380,14 +446,21 @@ export default function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setUploadModalOpen(true)}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs sm:text-sm font-medium px-3.5 py-2 transition-colors cursor-pointer shrink-0"
-          >
-            <FileUp className="w-4 h-4" />
-            Importar Relatório PDF
-          </button>
+          {permissions.canImport ? (
+            <button
+              type="button"
+              onClick={() => setUploadModalOpen(true)}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs sm:text-sm font-medium px-3.5 py-2 transition-colors cursor-pointer shrink-0"
+            >
+              <FileUp className="w-4 h-4" />
+              Importar Relatório
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#475569]">
+              <Shield className="w-3.5 h-3.5 text-[#64748B]" />
+              Modo Consulta (Somente Leitura)
+            </span>
+          )}
         </header>
 
         {/* Inline Toast Banner */}
@@ -415,13 +488,19 @@ export default function App() {
 
         {/* Main Content Canvas */}
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1440px] w-full mx-auto">
-          {initialLoading ? (
+          {activeTab === 'usuarios' && permissions.canManageUsers ? (
+            <UserManagementView
+              currentProfile={profile}
+              getToken={getToken}
+              onToast={showToast}
+            />
+          ) : activeTab === 'banco' && permissions.canViewDatabase ? (
+            <DatabaseSchemaView getToken={getToken} />
+          ) : initialLoading ? (
             <div className="py-24 flex items-center justify-center gap-2.5 text-sm text-[#475569]">
               <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
               Carregando relatórios salvos...
             </div>
-          ) : activeTab === 'banco' ? (
-            <DatabaseSchemaView getToken={getToken} />
           ) : !activeReportDetail || reportLoading ? (
             reportLoading ? (
               <div className="py-24 flex items-center justify-center gap-2.5 text-sm text-[#475569]">
@@ -435,45 +514,47 @@ export default function App() {
                   <Sparkles className="w-6 h-6" />
                 </div>
                 <h2 className="font-display text-2xl font-semibold text-[#0F172A]">
-                  Nenhum relatório policial importado ainda
+                  Nenhum relatório policial importado nesta conta
                 </h2>
                 <p className="mt-2.5 text-sm text-[#475569] leading-relaxed max-w-lg mx-auto">
-                  Envie um Relatório de Serviço em PDF para extrair automaticamente todas as
-                  ocorrências, gráficos por batalhão, bairro e horário, e gerar o resumo executivo
-                  com NVIDIA Nemotron 3 Ultra.
+                  {permissions.canImport
+                    ? 'Envie um Relatório de Serviço em PDF, CSV ou Excel para extrair automaticamente ocorrências, coordenadas GPS, manchas criminais PostGIS e gráficos interativos.'
+                    : 'Seu perfil atual é CONSULTA (somente leitura) e ainda não possui relatórios vinculados à sua conta.'}
                 </p>
 
-                <div className="mt-7 flex flex-col sm:flex-row items-center justify-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setUploadModalOpen(true)}
-                    disabled={sampleImporting}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-medium px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <FileUp className="w-4 h-4" />
-                    Enviar Relatório PDF
-                  </button>
+                {permissions.canImport && (
+                  <div className="mt-7 flex flex-col sm:flex-row items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setUploadModalOpen(true)}
+                      disabled={sampleImporting}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-medium px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      <FileUp className="w-4 h-4" />
+                      Importar PDF, CSV ou Excel
+                    </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleImportSample().catch(() => {
-                        /* handled via toast */
-                      });
-                    }}
-                    disabled={sampleImporting}
-                    className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-sm font-medium px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    {sampleImporting ? (
-                      <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
-                    ) : (
-                      <Sparkles className="w-4 h-4 text-[#1D4ED8]" />
-                    )}
-                    {sampleImporting
-                      ? 'Analisando 83 páginas...'
-                      : 'Testar com Relatório Modelo CIOSP'}
-                  </button>
-                </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleImportSample(false).catch(() => {
+                          /* handled via toast */
+                        });
+                      }}
+                      disabled={sampleImporting}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-sm font-medium px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      {sampleImporting ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
+                      ) : (
+                        <Sparkles className="w-4 h-4 text-[#1D4ED8]" />
+                      )}
+                      {sampleImporting
+                        ? 'Analisando 83 páginas...'
+                        : 'Testar com Relatório Modelo CIOSP'}
+                    </button>
+                  </div>
+                )}
               </div>
             )
           ) : activeTab === 'dashboard' ? (
@@ -481,6 +562,8 @@ export default function App() {
               detail={activeReportDetail}
               reports={reports}
               aiConfig={aiConfig}
+              canEdit={permissions.canEdit}
+              canDelete={permissions.canDelete}
               onSelectReport={loadReportDetail}
               onReanalyze={handleReanalyze}
               onDeleteReport={handleDeleteReport}
@@ -494,6 +577,8 @@ export default function App() {
           ) : activeTab === 'impressao' ? (
             <PrintableReportView
               detail={activeReportDetail}
+              canExport={permissions.canExport}
+              getToken={getToken}
               onOpenIncident={handleOpenIncidentFromDashboard}
             />
           ) : (
@@ -507,12 +592,22 @@ export default function App() {
         </main>
       </div>
 
-      {/* Upload Modal */}
-      <UploadReportModal
-        isOpen={uploadModalOpen}
-        onClose={() => setUploadModalOpen(false)}
-        onUploadFile={handleUploadFile}
-        onImportSample={handleImportSample}
+      {/* Upload Modal (ANALISTA / ADMINISTRADOR only) */}
+      {permissions.canImport && (
+        <UploadReportModal
+          isOpen={uploadModalOpen}
+          aiAuthorized={Boolean(aiConfig?.authorized)}
+          onClose={() => setUploadModalOpen(false)}
+          onUploadFile={handleUploadFile}
+          onImportSample={() => handleImportSample(false)}
+        />
+      )}
+
+      {/* Self Password Change Modal */}
+      <ChangePasswordModal
+        isOpen={passwordModalOpen}
+        onClose={() => setPasswordModalOpen(false)}
+        onUpdatePassword={updatePassword}
       />
     </div>
   );

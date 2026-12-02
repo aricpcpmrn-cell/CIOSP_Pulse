@@ -4,36 +4,90 @@ export interface VerifiedAuthIdentity {
   uid: string;
   email: string;
   displayName: string | null;
-  photoUrl: string | null;
-  provider: 'supabase' | 'firebase';
+  issuedAtMs: number | null;
+  provider: 'supabase';
 }
 
+export interface SupabasePasswordSession {
+  access_token: string;
+  refresh_token: string;
+  expires_at?: number;
+  userId: string;
+}
+
+let cachedVerifierClient: SupabaseClient | null | undefined;
 let cachedAdminClient: SupabaseClient | null | undefined;
 
-function getSupabaseServerCredentials() {
-  const url =
-    process.env.SUPABASE_URL?.trim() || process.env.VITE_SUPABASE_URL?.trim() || '';
-  const key =
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    process.env.SUPABASE_ANON_KEY?.trim() ||
-    process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
-    '';
-  return { url, key };
+type TestSignInHook = (
+  email: string,
+  password: string
+) => Promise<SupabasePasswordSession | null>;
+let testSignInHook: TestSignInHook | null = null;
+
+export function setTestSignInHook(fn: TestSignInHook | null) {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('setTestSignInHook só pode ser utilizado em NODE_ENV=test.');
+  }
+  testSignInHook = fn;
+}
+
+function getSupabaseUrl(): string {
+  return process.env.SUPABASE_URL?.trim() || process.env.VITE_SUPABASE_URL?.trim() || '';
+}
+
+function getSupabaseAnonKey(): string {
+  return process.env.SUPABASE_ANON_KEY?.trim() || process.env.VITE_SUPABASE_ANON_KEY?.trim() || '';
+}
+
+function getSupabaseServiceRoleKey(): string {
+  return process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
 }
 
 export function isSupabaseServerConfigured(): boolean {
-  const { url, key } = getSupabaseServerCredentials();
+  const url = getSupabaseUrl();
+  const key = getSupabaseAnonKey() || getSupabaseServiceRoleKey();
   return Boolean(url && key);
 }
 
-function getSupabaseServerClient(): SupabaseClient | null {
-  if (cachedAdminClient !== undefined) return cachedAdminClient;
-  const { url, key } = getSupabaseServerCredentials();
+export function isSupabaseAdminConfigured(): boolean {
+  return Boolean(getSupabaseUrl() && getSupabaseServiceRoleKey());
+}
+
+/**
+ * Uses the public anon key when available for regular user authentication and JWT verification,
+ * avoiding unnecessary usage of service_role.
+ */
+function getSupabaseVerifierClient(): SupabaseClient | null {
+  if (cachedVerifierClient !== undefined) return cachedVerifierClient;
+  const url = getSupabaseUrl();
+  const key = getSupabaseAnonKey() || getSupabaseServiceRoleKey();
   if (!url || !key) {
+    cachedVerifierClient = null;
+    return null;
+  }
+  cachedVerifierClient = createClient(url, key, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
+  return cachedVerifierClient;
+}
+
+/**
+ * Exclusively uses SUPABASE_SERVICE_ROLE_KEY on the server for verified
+ * ADMINISTRADOR actions (createUser, updateUserById, signOut).
+ * NEVER exposed to the browser and NEVER used without explicit RBAC checks.
+ */
+export function getSupabaseAdminClient(): SupabaseClient | null {
+  if (cachedAdminClient !== undefined) return cachedAdminClient;
+  const url = getSupabaseUrl();
+  const serviceKey = getSupabaseServiceRoleKey();
+  if (!url || !serviceKey) {
     cachedAdminClient = null;
     return null;
   }
-  cachedAdminClient = createClient(url, key, {
+  cachedAdminClient = createClient(url, serviceKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
@@ -42,10 +96,25 @@ function getSupabaseServerClient(): SupabaseClient | null {
   return cachedAdminClient;
 }
 
+export function decodeJwtIssuedAtMs(token: string): number | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+    const payload = JSON.parse(payloadJson) as { iat?: unknown };
+    if (typeof payload.iat === 'number' && Number.isFinite(payload.iat)) {
+      return payload.iat * 1000;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function verifySupabaseAccessToken(
   token: string
 ): Promise<VerifiedAuthIdentity | null> {
-  const client = getSupabaseServerClient();
+  const client = getSupabaseVerifierClient();
   if (!client) return null;
 
   const { data, error } = await client.auth.getUser(token);
@@ -56,19 +125,170 @@ export async function verifySupabaseAccessToken(
   const user = data.user;
   const meta = (user.user_metadata || {}) as Record<string, unknown>;
   const displayName =
+    (typeof meta.nome_completo === 'string' && meta.nome_completo) ||
     (typeof meta.full_name === 'string' && meta.full_name) ||
     (typeof meta.name === 'string' && meta.name) ||
-    null;
-  const photoUrl =
-    (typeof meta.avatar_url === 'string' && meta.avatar_url) ||
-    (typeof meta.picture === 'string' && meta.picture) ||
     null;
 
   return {
     uid: user.id,
-    email: user.email || `${user.id}@supabase.local`,
+    email: (user.email || `${user.id}@supabase.local`).toLowerCase(),
     displayName,
-    photoUrl,
+    issuedAtMs: decodeJwtIssuedAtMs(token),
     provider: 'supabase',
   };
+}
+
+/**
+ * Authenticates via supabase.auth.signInWithPassword() using a fresh stateless client
+ * initialized with the public anon key (never sharing session state across requests).
+ */
+export async function signInWithSupabasePassword(
+  email: string,
+  password: string
+): Promise<SupabasePasswordSession | null> {
+  if (process.env.NODE_ENV === 'test' && testSignInHook) {
+    return testSignInHook(email, password);
+  }
+
+  const url = getSupabaseUrl();
+  const anonKey = getSupabaseAnonKey() || getSupabaseServiceRoleKey();
+  if (!url || !anonKey) {
+    throw new Error('Supabase Auth não configurado no servidor.');
+  }
+
+  const statelessClient = createClient(url, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+    },
+  });
+
+  const { data, error } = await statelessClient.auth.signInWithPassword({
+    email: email.trim().toLowerCase(),
+    password,
+  });
+
+  if (error || !data.session || !data.user) {
+    return null;
+  }
+
+  return {
+    access_token: data.session.access_token,
+    refresh_token: data.session.refresh_token,
+    expires_at: data.session.expires_at,
+    userId: data.user.id,
+  };
+}
+
+export async function adminCreateSupabaseUserWithInitialPassword(params: {
+  email: string;
+  initialPassword: string;
+  nomeCompleto: string;
+  cpf: string;
+  matriculaFuncional: string;
+}): Promise<{ id: string; email: string }> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) {
+    throw new Error(
+      'SUPABASE_SERVICE_ROLE_KEY não configurada no servidor para criação administrativa de usuários.'
+    );
+  }
+
+  if (params.initialPassword.length < 6) {
+    throw new Error(
+      'A matrícula funcional deve ter pelo menos 6 caracteres para ser utilizada como senha inicial no Supabase Auth.'
+    );
+  }
+
+  const normalizedEmail = params.email.trim().toLowerCase();
+  const { data, error } = await admin.auth.admin.createUser({
+    email: normalizedEmail,
+    password: params.initialPassword,
+    email_confirm: true,
+    user_metadata: {
+      nome_completo: params.nomeCompleto.trim(),
+      full_name: params.nomeCompleto.trim(),
+      cpf: params.cpf,
+      matricula_funcional: params.matriculaFuncional.trim(),
+    },
+  });
+
+  if (error || !data?.user) {
+    throw new Error(error?.message || 'Não foi possível criar a conta no Supabase Auth.');
+  }
+
+  return {
+    id: data.user.id,
+    email: data.user.email || normalizedEmail,
+  };
+}
+
+export async function adminUpdateSupabaseUserPassword(
+  userId: string,
+  newPassword: string
+): Promise<boolean> {
+  if (process.env.NODE_ENV === 'test') {
+    return true;
+  }
+  const admin = getSupabaseAdminClient();
+  if (!admin) {
+    throw new Error(
+      'SUPABASE_SERVICE_ROLE_KEY não configurada no servidor para atualização de senha.'
+    );
+  }
+  const { error } = await admin.auth.admin.updateUserById(userId, {
+    password: newPassword,
+  });
+  if (error) {
+    throw new Error(error.message || 'Falha ao atualizar a senha no Supabase Auth.');
+  }
+  return true;
+}
+
+export async function adminSetSupabaseUserBan(
+  userId: string,
+  blocked: boolean
+): Promise<void> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    await admin.auth.admin.updateUserById(userId, {
+      ban_duration: blocked ? '876000h' : 'none',
+    });
+  } catch (err) {
+    console.error('Failed to update Supabase user ban state:', err);
+  }
+}
+
+export async function adminRevokeSupabaseSessions(userId: string): Promise<void> {
+  const admin = getSupabaseAdminClient();
+  if (!admin) return;
+  try {
+    const authAdmin = admin.auth.admin as unknown as {
+      signOut?: (jwtOrUserId: string, scope?: 'global' | 'local' | 'others') => Promise<unknown>;
+    };
+    if (typeof authAdmin.signOut === 'function') {
+      await authAdmin.signOut(userId, 'global');
+    }
+  } catch (err) {
+    console.error('Failed to revoke Supabase sessions via admin API:', err);
+  }
+}
+
+export async function sendSupabasePasswordResetEmail(
+  email: string,
+  redirectTo?: string
+): Promise<boolean> {
+  const client = getSupabaseVerifierClient();
+  if (!client) return false;
+
+  const { error } = await client.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+    redirectTo,
+  });
+  if (error) {
+    console.error('Error sending Supabase password reset email:', error.message);
+    return false;
+  }
+  return true;
 }

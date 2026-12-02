@@ -32,6 +32,8 @@ interface DashboardViewProps {
   detail: ReportDetail;
   reports: PoliceReportSummary[];
   aiConfig: AiConfigInfo | null;
+  canEdit?: boolean;
+  canDelete?: boolean;
   onSelectReport: (id: number) => void;
   onReanalyze: (id: number) => Promise<void>;
   onDeleteReport: (id: number) => Promise<void>;
@@ -56,6 +58,8 @@ export function DashboardView({
   detail,
   reports,
   aiConfig,
+  canEdit = true,
+  canDelete = true,
   onSelectReport,
   onReanalyze,
   onDeleteReport,
@@ -201,53 +205,58 @@ export function DashboardView({
           </p>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleReanalyze}
-            disabled={reanalyzing}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-medium px-3 py-2 transition-colors disabled:opacity-50 cursor-pointer"
-          >
-            {reanalyzing ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
-            ) : (
-              <RefreshCw className="w-3.5 h-3.5 text-[#475569]" />
+        {(canEdit || canDelete) && (
+          <div className="flex items-center gap-2 shrink-0">
+            {canEdit && (
+              <button
+                type="button"
+                onClick={handleReanalyze}
+                disabled={reanalyzing}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-medium px-3 py-2 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {reanalyzing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 text-[#475569]" />
+                )}
+                Reanalisar com IA
+              </button>
             )}
-            Reanalisar com IA
-          </button>
 
-          {confirmDelete ? (
-            <div className="inline-flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmDelete(false);
-                  onDeleteReport(report.id);
-                }}
-                className="rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium px-3 py-2 cursor-pointer"
-              >
-                Confirmar exclusão
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmDelete(false)}
-                className="rounded-lg border border-[#CBD5E1] bg-white text-xs text-[#475569] px-2.5 py-2 cursor-pointer"
-              >
-                Cancelar
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setConfirmDelete(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[#64748B] text-xs font-medium px-2.5 py-2 transition-colors cursor-pointer"
-              aria-label="Excluir relatório"
-              title="Excluir relatório"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
+            {canDelete &&
+              (confirmDelete ? (
+                <div className="inline-flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDelete(false);
+                      onDeleteReport(report.id);
+                    }}
+                    className="rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium px-3 py-2 cursor-pointer"
+                  >
+                    Confirmar exclusão
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(false)}
+                    className="rounded-lg border border-[#CBD5E1] bg-white text-xs text-[#475569] px-2.5 py-2 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmDelete(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-white hover:bg-red-50 hover:text-red-700 hover:border-red-200 text-[#64748B] text-xs font-medium px-2.5 py-2 transition-colors cursor-pointer"
+                  aria-label="Excluir relatório"
+                  title="Excluir relatório"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              ))}
+          </div>
+        )}
       </div>
 
       {/* 4-Column Flat KPI Strip */}

@@ -4,9 +4,36 @@ import path from 'path';
 import multer from 'multer';
 import { z } from 'zod';
 import { fileURLToPath } from 'url';
-import { AuthRequest, requireAuth } from '../middleware/auth.ts';
-import { getDatabaseRuntimeInfo } from '../db/index.ts';
+import {
+  AuthRequest,
+  requireAuth,
+  requireAuthAllowFirstPassword,
+  requireRole,
+} from '../middleware/auth.ts';
+import {
+  checkAndConsumeRecoveryRateLimit,
+  checkLoginRateLimit,
+  clearLoginFailures,
+  recordLoginFailure,
+} from '../middleware/rateLimit.ts';
+import { getDatabaseRuntimeInfo, verifyAndHealDatabaseConnection } from '../db/index.ts';
 import { isPostgisAvailable, queryIncidentsWithinRadius } from '../db/spatial.ts';
+import {
+  checkCpfAvailable,
+  computePermissions,
+  getProfileByCpf,
+  getProfileById,
+  listAuditLogs,
+  listProfiles,
+  markFirstPasswordCompleted,
+  markPasswordResetToMatricula,
+  markProfileSessionRevoked,
+  ProfileDomainError,
+  recordAuditLog,
+  touchProfileLastAccess,
+  updateProfileByAdmin,
+  upsertProfileFromAdmin,
+} from '../db/profiles.ts';
 import {
   createBatchTasksForUser,
   createFullReport,
@@ -24,29 +51,61 @@ import { parseCiospSpreadsheet } from '../lib/spreadsheetParser.ts';
 import {
   AnalysisInput,
   analyzePoliceReportWithNemotron,
+  isExternalAiAuthorized,
   resolveOpenRouterModel,
 } from '../lib/openrouter.ts';
-import { isSupabaseServerConfigured } from '../lib/supabase-server.ts';
+import {
+  adminCreateSupabaseUserWithInitialPassword,
+  adminRevokeSupabaseSessions,
+  adminSetSupabaseUserBan,
+  adminUpdateSupabaseUserPassword,
+  isSupabaseAdminConfigured,
+  isSupabaseServerConfigured,
+  sendSupabasePasswordResetEmail,
+  signInWithSupabasePassword,
+} from '../lib/supabase-server.ts';
+import {
+  buildInternalCpfAuthEmail,
+  isInternalCpfEmail,
+  isValidCpf,
+  normalizeCpf,
+} from '../lib/cpf.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..', '..');
 
 const SAMPLE_PDF_FILENAME = 'RelatorioServico_2026-12-01_15-01-28_52fda812.pdf';
+const GENERIC_CPF_LOGIN_ERROR =
+  'CPF ou senha inválidos. Verifique os dados informados.';
 
 function resolveProjectFile(relativeSegments: string[]): string | null {
   const roots = [process.cwd(), PROJECT_ROOT];
   for (const root of roots) {
     const baseDir = path.resolve(root);
     const candidate = path.resolve(baseDir, ...relativeSegments);
-    if (
-      candidate.startsWith(baseDir + path.sep) &&
-      fs.existsSync(candidate)
-    ) {
+    if (candidate.startsWith(baseDir + path.sep) && fs.existsSync(candidate)) {
       return candidate;
     }
   }
   return null;
+}
+
+function getClientIp(req: express.Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.ip || req.socket?.remoteAddress || 'unknown';
+}
+
+function getAppOrigin(req: express.Request): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  const proto = (req.headers['x-forwarded-proto'] as string) || req.protocol || 'https';
+  const host = req.headers['x-forwarded-host'] || req.headers.host;
+  if (host) return `${proto}://${host}`;
+  return 'http://localhost:3000';
 }
 
 const ALLOWED_EXTENSIONS = ['.pdf', '.csv', '.xlsx', '.xls'];
@@ -71,6 +130,70 @@ const upload = multer({
   },
 });
 
+const loginCpfSchema = z.object({
+  cpf: z.string().trim().min(11).max(18),
+  password: z.string().min(1).max(128),
+});
+
+const loginGuardSchema = z.object({
+  action: z.enum(['check', 'fail', 'success']),
+  email: z.string().trim().max(255).optional(),
+});
+
+const recoverPasswordSchema = z.object({
+  cpf: z.string().trim().min(11).max(18),
+});
+
+const completeFirstPasswordSchema = z.object({
+  newPassword: z
+    .string()
+    .min(8, 'A senha pessoal deve conter pelo menos 8 caracteres.')
+    .max(128),
+});
+
+const accessRoleSchema = z.enum(['ADMINISTRADOR', 'ANALISTA', 'CONSULTA']);
+const userStatusSchema = z.enum(['PENDENTE', 'ATIVO', 'INATIVO', 'BLOQUEADO']);
+
+const adminCreateUserSchema = z.object({
+  nomeCompleto: z.string().trim().min(3, 'Informe o nome completo.').max(180),
+  cpf: z
+    .string()
+    .trim()
+    .refine((val) => isValidCpf(val), 'Informe um CPF válido (11 dígitos).'),
+  matriculaFuncional: z
+    .string()
+    .trim()
+    .min(6, 'A matrícula deve conter pelo menos 6 caracteres (usada como senha inicial).')
+    .max(80),
+  email: z
+    .string()
+    .trim()
+    .email('E-mail institucional inválido.')
+    .max(255)
+    .optional()
+    .or(z.literal('')),
+  postoGraduacao: z.string().trim().max(80).nullable().optional(),
+  unidadeLotacao: z.string().trim().max(120).nullable().optional(),
+  perfilAcesso: accessRoleSchema.default('CONSULTA'),
+  status: userStatusSchema.default('ATIVO'),
+});
+
+const adminUpdateUserSchema = z.object({
+  nomeCompleto: z.string().trim().min(3).max(180).optional(),
+  cpf: z
+    .string()
+    .trim()
+    .refine((val) => isValidCpf(val), 'CPF inválido.')
+    .optional(),
+  matriculaFuncional: z.string().trim().min(6).max(80).nullable().optional(),
+  postoGraduacao: z.string().trim().max(80).nullable().optional(),
+  unidadeLotacao: z.string().trim().max(120).nullable().optional(),
+  perfilAcesso: accessRoleSchema.optional(),
+  status: userStatusSchema.optional(),
+});
+
+const uuidParamSchema = z.string().uuid('Identificador de usuário inválido.');
+
 const createTaskSchema = z.object({
   title: z.string().trim().min(2).max(200),
   description: z.string().trim().max(2000).nullable().optional(),
@@ -94,6 +217,12 @@ const spatialQuerySchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
   radiusMeters: z.number().min(100).max(25000).default(1000),
+});
+
+const auditExportSchema = z.object({
+  format: z.enum(['pdf', 'print']).default('pdf'),
+  fileName: z.string().trim().max(200).optional(),
+  crimeTypes: z.array(z.string().trim().max(40)).max(10).optional(),
 });
 
 function buildAnalysisInputFromParsed(
@@ -170,21 +299,261 @@ export function createApiApp() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '5mb' }));
 
+  // =========================================================================
+  // Health & Public CPF Auth Endpoints (rate-limited, zero enumeration)
+  // =========================================================================
   app.get('/api/health', async (_req, res) => {
-    const postgis = await isPostgisAvailable();
+    const dbStatus = await verifyAndHealDatabaseConnection(true);
+    const postgis = dbStatus.connected ? await isPostgisAvailable() : false;
     res.json({
-      ok: true,
-      database: getDatabaseRuntimeInfo(),
+      ok: dbStatus.connected,
+      database: {
+        ...getDatabaseRuntimeInfo(),
+        connected: dbStatus.connected,
+      },
       spatialEngine: postgis ? 'postgis' : 'haversine',
       mapStack: 'leaflet+openstreetmap',
-      authProvider: isSupabaseServerConfigured() ? 'supabase' : 'firebase',
+      authProvider: 'supabase',
+      loginMethod: 'cpf',
+      supabaseConfigured: isSupabaseServerConfigured(),
+      adminProvisioningConfigured: isSupabaseAdminConfigured(),
     });
   });
 
-  app.get('/api/me', requireAuth, async (req: AuthRequest, res) => {
+  app.post('/api/auth/login-cpf', async (req, res) => {
+    const parsed = loginCpfSchema.safeParse(req.body);
+    if (!parsed.success || !isValidCpf(parsed.data.cpf)) {
+      return res.status(400).json({ error: 'Informe um CPF válido e sua senha.' });
+    }
+
+    const ip = getClientIp(req);
+    const cpfDigits = normalizeCpf(parsed.data.cpf);
+
+    const rateStatus = checkLoginRateLimit(ip, cpfDigits);
+    if (!rateStatus.allowed) {
+      return res.status(429).json({
+        error:
+          'Muitas tentativas de autenticação. Aguarde alguns minutos antes de tentar novamente.',
+        retryAfterSeconds: rateStatus.retryAfterSeconds,
+      });
+    }
+
+    try {
+      const dbStatus = await verifyAndHealDatabaseConnection();
+      if (!dbStatus.connected) {
+        return res.status(503).json({
+          error:
+            dbStatus.diagnostic ||
+            'Banco de dados indisponível. Verifique a variável DATABASE_URL.',
+          code: dbStatus.errorCode || 'DB_UNAVAILABLE',
+        });
+      }
+
+      const profile = await getProfileByCpf(cpfDigits);
+      if (!profile) {
+        const failRes = recordLoginFailure(ip, cpfDigits);
+        if (failRes.blocked) {
+          return res.status(429).json({
+            error:
+              'Muitas tentativas de autenticação. Aguarde alguns minutos antes de tentar novamente.',
+            retryAfterSeconds: failRes.retryAfterSeconds,
+          });
+        }
+        return res.status(401).json({ error: GENERIC_CPF_LOGIN_ERROR });
+      }
+
+      const session = await signInWithSupabasePassword(profile.email, parsed.data.password);
+      if (!session) {
+        const failRes = recordLoginFailure(ip, cpfDigits);
+        if (failRes.blocked) {
+          return res.status(429).json({
+            error:
+              'Muitas tentativas de autenticação. Aguarde alguns minutos antes de tentar novamente.',
+            retryAfterSeconds: failRes.retryAfterSeconds,
+          });
+        }
+        return res.status(401).json({ error: GENERIC_CPF_LOGIN_ERROR });
+      }
+
+      if (profile.status !== 'ATIVO') {
+        return res.status(403).json({
+          error:
+            'Acesso bloqueado ou inativo. Entre em contato com o administrador do sistema.',
+          code: `ACCOUNT_${profile.status}`,
+        });
+      }
+
+      clearLoginFailures(ip, cpfDigits);
+      void touchProfileLastAccess(profile.id);
+
+      return res.json({
+        session: {
+          access_token: session.access_token,
+          refresh_token: session.refresh_token,
+          expires_at: session.expires_at,
+        },
+        profile,
+        permissions: computePermissions(profile.perfilAcesso),
+      });
+    } catch (error: unknown) {
+      console.error('CPF login error:', error);
+      const cause = (error as { cause?: { code?: string } })?.cause;
+      if (cause?.code === '28P01') {
+        return res.status(503).json({
+          error:
+            'Falha de autenticação no PostgreSQL (DATABASE_URL). Verifique a senha do banco no painel do Supabase.',
+          code: '28P01',
+        });
+      }
+      const message =
+        error instanceof Error && error.message.includes('não configurado')
+          ? error.message
+          : 'Erro ao autenticar. Tente novamente.';
+      return res.status(503).json({ error: message });
+    }
+  });
+
+  app.post(
+    '/api/auth/complete-first-password',
+    requireAuthAllowFirstPassword,
+    async (req: AuthRequest, res) => {
+      const parsed = completeFirstPasswordSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error:
+            parsed.error.issues[0]?.message ||
+            'A senha pessoal deve conter pelo menos 8 caracteres.',
+        });
+      }
+
+      const profile = req.profile!;
+      const newPassword = parsed.data.newPassword;
+      const normalizedNew = newPassword.trim().toLowerCase();
+      const normalizedMatricula = (profile.matriculaFuncional || '').trim().toLowerCase();
+      const normalizedCpf = normalizeCpf(profile.cpf);
+
+      if (normalizedMatricula && normalizedNew === normalizedMatricula) {
+        return res.status(400).json({
+          error:
+            'Sua senha pessoal não pode ser igual ao número da matrícula. Escolha uma nova senha.',
+        });
+      }
+
+      if (normalizedCpf && normalizeCpf(newPassword) === normalizedCpf && newPassword.replace(/\D/g, '').length === 11) {
+        return res.status(400).json({
+          error: 'Sua senha pessoal não pode ser igual ao seu CPF.',
+        });
+      }
+
+      try {
+        await adminUpdateSupabaseUserPassword(profile.id, newPassword);
+        const updated = await markFirstPasswordCompleted(profile.id);
+
+        await recordAuditLog({
+          actorProfileId: profile.id,
+          actorEmail: profile.email,
+          actorRole: profile.perfilAcesso,
+          action: 'USER_FIRST_PASSWORD_SET',
+          targetType: 'profile',
+          targetId: profile.id,
+          details: { cpf: profile.cpf },
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({
+          ok: true,
+          profile: updated,
+          message: 'Senha pessoal cadastrada com sucesso.',
+        });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar a senha pessoal.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post('/api/auth/login-guard', (req, res) => {
+    const parsed = loginGuardSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Requisição inválida.' });
+    }
+    const ip = getClientIp(req);
+    const { action, email } = parsed.data;
+
+    if (action === 'check') {
+      const status = checkLoginRateLimit(ip, email);
+      if (!status.allowed) {
+        return res.status(429).json({
+          error:
+            'Muitas tentativas de autenticação. Aguarde alguns minutos antes de tentar novamente.',
+          retryAfterSeconds: status.retryAfterSeconds,
+        });
+      }
+      return res.json({ allowed: true });
+    }
+
+    if (action === 'fail') {
+      const result = recordLoginFailure(ip, email);
+      if (result.blocked) {
+        return res.status(429).json({
+          error:
+            'Muitas tentativas de autenticação. Aguarde alguns minutos antes de tentar novamente.',
+          retryAfterSeconds: result.retryAfterSeconds,
+        });
+      }
+      return res.json({ recorded: true });
+    }
+
+    clearLoginFailures(ip, email);
+    return res.json({ cleared: true });
+  });
+
+  app.post('/api/auth/recover-password', async (req, res) => {
+    const parsed = recoverPasswordSchema.safeParse(req.body);
+    if (!parsed.success || !isValidCpf(parsed.data.cpf)) {
+      return res.status(400).json({ error: 'Informe um CPF válido.' });
+    }
+    const ip = getClientIp(req);
+    const cpfDigits = normalizeCpf(parsed.data.cpf);
+    const limit = checkAndConsumeRecoveryRateLimit(ip, cpfDigits);
+    if (!limit.allowed) {
+      return res.status(429).json({
+        error:
+          'Muitas solicitações de recuperação de senha. Aguarde alguns minutos e tente novamente.',
+        retryAfterSeconds: limit.retryAfterSeconds,
+      });
+    }
+
+    // Only send email if the profile exists, is active, and has a real institutional email;
+    // NEVER reveal whether the CPF is registered.
+    if (isSupabaseServerConfigured()) {
+      try {
+        const profile = await getProfileByCpf(cpfDigits);
+        if (profile && profile.status === 'ATIVO' && !isInternalCpfEmail(profile.email)) {
+          await sendSupabasePasswordResetEmail(profile.email, `${getAppOrigin(req)}/`);
+        }
+      } catch {
+        // swallow lookup errors to avoid enumeration
+      }
+    }
+
+    return res.json({
+      ok: true,
+      message:
+        'Se o CPF informado possuir um e-mail institucional vinculado e ativo, um link seguro de redefinição será enviado. Caso contrário, solicite ao Administrador a redefinição da senha para sua matrícula.',
+    });
+  });
+
+  // =========================================================================
+  // Current Authenticated Profile & Runtime Info (allows first-password state)
+  // =========================================================================
+  app.get('/api/me', requireAuthAllowFirstPassword, async (req: AuthRequest, res) => {
     const postgis = await isPostgisAvailable();
     res.json({
       user: req.dbUser,
+      profile: req.profile,
+      permissions: req.permissions,
       runtime: {
         ...getDatabaseRuntimeInfo(),
         spatialEngine: postgis ? 'postgis' : 'haversine',
@@ -193,22 +562,414 @@ export function createApiApp() {
         provider: 'OpenRouter.ai',
         model: resolveOpenRouterModel(process.env.OPENROUTER_MODEL),
         configured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+        authorized: isExternalAiAuthorized(),
       },
     });
   });
 
-  app.get('/api/schema-sql', requireAuth, (_req: AuthRequest, res) => {
-    try {
-      const schemaPath = resolveProjectFile(['supabase', 'schema.sql']);
-      const sqlContent = schemaPath ? fs.readFileSync(schemaPath, 'utf-8') : '';
-      res.json({ sql: sqlContent });
-    } catch (error) {
-      console.error('Failed to read schema.sql:', error);
-      res.status(500).json({ error: 'Não foi possível ler o script SQL.' });
-    }
-  });
+  // =========================================================================
+  // Database Schema & Migration SQL (ADMINISTRADOR only)
+  // =========================================================================
+  app.get(
+    '/api/schema-sql',
+    requireAuth,
+    requireRole('ADMINISTRADOR'),
+    async (req: AuthRequest, res) => {
+      try {
+        const schemaPath = resolveProjectFile(['supabase', 'schema.sql']);
+        const migration002Path = resolveProjectFile([
+          'supabase',
+          'migrations',
+          '002_supabase_auth_rbac_profiles.sql',
+        ]);
+        const migration003Path = resolveProjectFile([
+          'supabase',
+          'migrations',
+          '003_cpf_auth_first_login_password.sql',
+        ]);
+        const sqlContent = schemaPath ? fs.readFileSync(schemaPath, 'utf-8') : '';
+        const migration002 = migration002Path ? fs.readFileSync(migration002Path, 'utf-8') : '';
+        const migration003 = migration003Path ? fs.readFileSync(migration003Path, 'utf-8') : '';
 
-  // Reports endpoints
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'SCHEMA_SQL_VIEW',
+          targetType: 'database',
+          targetId: 'supabase/schema.sql',
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({
+          sql: sqlContent,
+          migrationSql: migration002,
+          migration003Sql: migration003,
+        });
+      } catch (error) {
+        console.error('Failed to read schema SQL:', error);
+        res.status(500).json({ error: 'Não foi possível ler o script SQL.' });
+      }
+    }
+  );
+
+  // =========================================================================
+  // Admin User Management & Audit Logs (ADMINISTRADOR only)
+  // =========================================================================
+  app.get(
+    '/api/admin/users',
+    requireAuth,
+    requireRole('ADMINISTRADOR'),
+    async (req: AuthRequest, res) => {
+      try {
+        const users = await listProfiles({
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          unidade: typeof req.query.unidade === 'string' ? req.query.unidade : undefined,
+          perfil: typeof req.query.perfil === 'string' ? req.query.perfil : undefined,
+          status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        });
+        res.json({
+          users,
+          adminProvisioningConfigured: isSupabaseAdminConfigured(),
+        });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao listar usuários.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/users',
+    requireAuth,
+    requireRole('ADMINISTRADOR'),
+    async (req: AuthRequest, res) => {
+      const parsed = adminCreateUserSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error:
+            parsed.error.issues[0]?.message ||
+            'Dados inválidos para cadastro de usuário.',
+          details: parsed.error.flatten(),
+        });
+      }
+
+      const cpfDigits = normalizeCpf(parsed.data.cpf);
+      const matricula = parsed.data.matriculaFuncional.trim();
+      const authEmail = parsed.data.email?.trim()
+        ? parsed.data.email.trim().toLowerCase()
+        : buildInternalCpfAuthEmail(cpfDigits);
+
+      try {
+        const cpfFree = await checkCpfAvailable(cpfDigits);
+        if (!cpfFree) {
+          return res.status(409).json({
+            error: 'Já existe um usuário cadastrado com este CPF.',
+          });
+        }
+
+        const createdAuth = await adminCreateSupabaseUserWithInitialPassword({
+          email: authEmail,
+          initialPassword: matricula,
+          nomeCompleto: parsed.data.nomeCompleto,
+          cpf: cpfDigits,
+          matriculaFuncional: matricula,
+        });
+
+        const profile = await upsertProfileFromAdmin({
+          id: createdAuth.id,
+          nomeCompleto: parsed.data.nomeCompleto,
+          cpf: cpfDigits,
+          email: createdAuth.email,
+          matriculaFuncional: matricula,
+          postoGraduacao: parsed.data.postoGraduacao ?? null,
+          unidadeLotacao: parsed.data.unidadeLotacao ?? null,
+          perfilAcesso: parsed.data.perfilAcesso,
+          status: parsed.data.status,
+          mustChangePassword: true,
+          createdBy: req.profile!.id,
+        });
+
+        if (profile.status === 'BLOQUEADO' || profile.status === 'INATIVO') {
+          await adminSetSupabaseUserBan(profile.id, true);
+        }
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'USER_CREATE',
+          targetType: 'profile',
+          targetId: profile.id,
+          details: {
+            cpf: cpfDigits,
+            matriculaFuncional: matricula,
+            perfilAcesso: profile.perfilAcesso,
+            status: profile.status,
+            unidadeLotacao: profile.unidadeLotacao,
+            mustChangePassword: true,
+          },
+          ipAddress: getClientIp(req),
+        });
+
+        res.status(201).json({
+          user: profile,
+        });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao criar usuário.';
+        res.status(400).json({ error: message });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/admin/users/:id',
+    requireAuth,
+    requireRole('ADMINISTRADOR'),
+    async (req: AuthRequest, res) => {
+      const idCheck = uuidParamSchema.safeParse(req.params.id);
+      if (!idCheck.success) {
+        return res.status(400).json({ error: 'ID de usuário inválido.' });
+      }
+      const parsed = adminUpdateUserSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error:
+            parsed.error.issues[0]?.message ||
+            'Dados inválidos para atualização do usuário.',
+          details: parsed.error.flatten(),
+        });
+      }
+
+      try {
+        const { previous, updated, shouldRevokeSessions } = await updateProfileByAdmin({
+          actorId: req.profile!.id,
+          targetId: idCheck.data,
+          updates: parsed.data,
+        });
+
+        if (updated.status !== previous.status) {
+          const shouldBan = updated.status === 'BLOQUEADO' || updated.status === 'INATIVO';
+          await adminSetSupabaseUserBan(updated.id, shouldBan);
+        }
+        if (shouldRevokeSessions) {
+          await adminRevokeSupabaseSessions(updated.id);
+        }
+
+        const action =
+          updated.status !== previous.status
+            ? 'USER_STATUS_CHANGE'
+            : updated.perfilAcesso !== previous.perfilAcesso
+              ? 'USER_ROLE_CHANGE'
+              : 'USER_UPDATE';
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action,
+          targetType: 'profile',
+          targetId: updated.id,
+          details: {
+            targetCpf: updated.cpf,
+            targetEmail: updated.email,
+            previousRole: previous.perfilAcesso,
+            newRole: updated.perfilAcesso,
+            previousStatus: previous.status,
+            newStatus: updated.status,
+            unidadeLotacao: updated.unidadeLotacao,
+            sessionsRevoked: shouldRevokeSessions,
+          },
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({ user: updated });
+      } catch (error: unknown) {
+        if (error instanceof ProfileDomainError) {
+          return res.status(error.statusCode).json({ error: error.message });
+        }
+        const message =
+          error instanceof Error ? error.message : 'Erro ao atualizar usuário.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/users/:id/reset-to-matricula',
+    requireAuth,
+    requireRole('ADMINISTRADOR'),
+    async (req: AuthRequest, res) => {
+      const idCheck = uuidParamSchema.safeParse(req.params.id);
+      if (!idCheck.success) {
+        return res.status(400).json({ error: 'ID de usuário inválido.' });
+      }
+      try {
+        const target = await getProfileById(idCheck.data);
+        if (!target) {
+          return res.status(404).json({ error: 'Usuário não encontrado.' });
+        }
+        const matricula = target.matriculaFuncional?.trim();
+        if (!matricula || matricula.length < 6) {
+          return res.status(400).json({
+            error:
+              'O usuário não possui matrícula funcional válida (mínimo 6 caracteres) cadastrada.',
+          });
+        }
+
+        await adminUpdateSupabaseUserPassword(target.id, matricula);
+        const updated = await markPasswordResetToMatricula(target.id);
+        await adminRevokeSupabaseSessions(target.id);
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'USER_RESET_TO_MATRICULA',
+          targetType: 'profile',
+          targetId: target.id,
+          details: { targetCpf: target.cpf },
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({
+          ok: true,
+          user: updated,
+          message:
+            'Senha redefinida para o número da matrícula. O usuário deverá cadastrar uma nova senha pessoal no próximo acesso.',
+        });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao redefinir senha para matrícula.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/users/:id/send-reset',
+    requireAuth,
+    requireRole('ADMINISTRADOR'),
+    async (req: AuthRequest, res) => {
+      const idCheck = uuidParamSchema.safeParse(req.params.id);
+      if (!idCheck.success) {
+        return res.status(400).json({ error: 'ID de usuário inválido.' });
+      }
+      try {
+        const target = await getProfileById(idCheck.data);
+        if (!target) {
+          return res.status(404).json({ error: 'Usuário não encontrado.' });
+        }
+
+        if (isInternalCpfEmail(target.email)) {
+          return res.status(400).json({
+            error:
+              'Este usuário não possui e-mail institucional vinculado. Utilize a opção "Redefinir senha p/ matrícula".',
+          });
+        }
+
+        const sent = await sendSupabasePasswordResetEmail(
+          target.email,
+          `${getAppOrigin(req)}/`
+        );
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'USER_PASSWORD_RESET',
+          targetType: 'profile',
+          targetId: target.id,
+          details: { targetEmail: target.email, sent },
+          ipAddress: getClientIp(req),
+        });
+
+        if (!sent) {
+          return res.status(503).json({
+            error:
+              'Não foi possível enviar o link de senha. Verifique a configuração de SMTP e URL do Supabase Auth.',
+          });
+        }
+
+        res.json({
+          ok: true,
+          message: `Link seguro para redefinição de senha enviado para ${target.email}.`,
+        });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao enviar link de senha.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/admin/users/:id/revoke-sessions',
+    requireAuth,
+    requireRole('ADMINISTRADOR'),
+    async (req: AuthRequest, res) => {
+      const idCheck = uuidParamSchema.safeParse(req.params.id);
+      if (!idCheck.success) {
+        return res.status(400).json({ error: 'ID de usuário inválido.' });
+      }
+      try {
+        const updated = await markProfileSessionRevoked(idCheck.data);
+        if (!updated) {
+          return res.status(404).json({ error: 'Usuário não encontrado.' });
+        }
+
+        await adminRevokeSupabaseSessions(updated.id);
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'USER_REVOKE_SESSIONS',
+          targetType: 'profile',
+          targetId: updated.id,
+          details: { targetCpf: updated.cpf, targetEmail: updated.email },
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({
+          ok: true,
+          user: updated,
+          message: 'Sessões ativas do usuário revogadas com sucesso.',
+        });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao revogar sessões.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.get(
+    '/api/admin/audit-logs',
+    requireAuth,
+    requireRole('ADMINISTRADOR'),
+    async (req: AuthRequest, res) => {
+      try {
+        const limitRaw = Number(req.query.limit);
+        const logs = await listAuditLogs({
+          action: typeof req.query.action === 'string' ? req.query.action : undefined,
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 100,
+        });
+        res.json({ logs });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao consultar logs de auditoria.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  // =========================================================================
+  // Reports Endpoints (isolated strictly by authenticated account user_id)
+  // =========================================================================
   app.get('/api/reports', requireAuth, async (req: AuthRequest, res) => {
     try {
       const reports = await listReportsByUser(req.dbUser!.id);
@@ -236,7 +997,6 @@ export function createApiApp() {
     }
   });
 
-  // PostGIS Spatial Radius Analysis (with Haversine fallback when PostGIS is unavailable)
   app.post('/api/reports/:id/spatial-query', requireAuth, async (req: AuthRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -267,6 +1027,7 @@ export function createApiApp() {
   app.post(
     '/api/reports/upload',
     requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
     (req, res, next) => {
       upload.single('file')(req, res, (err) => {
         if (err) {
@@ -290,12 +1051,16 @@ export function createApiApp() {
           lowerName.endsWith('.xlsx') ||
           lowerName.endsWith('.xls');
 
+        const allowExternalAi =
+          req.body?.allowExternalAi === 'true' || req.body?.allowExternalAi === true;
+
         const parsed = isSpreadsheet
           ? await parseCiospSpreadsheet(req.file.buffer, safeFileName)
           : await parseCiospPdf(req.file.buffer, safeFileName);
 
         const analysis = await analyzePoliceReportWithNemotron(
-          buildAnalysisInputFromParsed(parsed)
+          buildAnalysisInputFromParsed(parsed),
+          { allowExternalAi }
         );
 
         const created = await createFullReport({
@@ -303,6 +1068,21 @@ export function createApiApp() {
           fileName: safeFileName,
           ...parsed,
           ...analysis,
+        });
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'REPORT_IMPORT',
+          targetType: 'report',
+          targetId: String(created.id),
+          details: {
+            fileName: safeFileName,
+            incidentsCount: parsed.incidents.length,
+            aiModelUsed: analysis.aiModelUsed,
+          },
+          ipAddress: getClientIp(req),
         });
 
         const detail = await getReportDetailForUser(created.id, req.dbUser!.id);
@@ -316,138 +1096,238 @@ export function createApiApp() {
     }
   );
 
-  app.post('/api/reports/import-sample', requireAuth, async (req: AuthRequest, res) => {
-    try {
-      const resolvedPath = resolveProjectFile([
-        'public',
-        'assets',
-        'aistudio',
-        SAMPLE_PDF_FILENAME,
-      ]);
-      if (!resolvedPath) {
-        return res
-          .status(404)
-          .json({ error: 'Arquivo PDF de referência não encontrado.' });
+  app.post(
+    '/api/reports/import-sample',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      try {
+        const resolvedPath = resolveProjectFile([
+          'public',
+          'assets',
+          'aistudio',
+          SAMPLE_PDF_FILENAME,
+        ]);
+        if (!resolvedPath) {
+          return res
+            .status(404)
+            .json({ error: 'Arquivo PDF de referência não encontrado.' });
+        }
+
+        const allowExternalAi = req.body?.allowExternalAi === true;
+        const buffer = fs.readFileSync(resolvedPath);
+        const parsed = await parseCiospPdf(buffer, SAMPLE_PDF_FILENAME);
+        const analysis = await analyzePoliceReportWithNemotron(
+          buildAnalysisInputFromParsed(parsed),
+          { allowExternalAi }
+        );
+
+        const created = await createFullReport({
+          userId: req.dbUser!.id,
+          fileName: SAMPLE_PDF_FILENAME,
+          ...parsed,
+          ...analysis,
+        });
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'REPORT_IMPORT_SAMPLE',
+          targetType: 'report',
+          targetId: String(created.id),
+          details: {
+            fileName: SAMPLE_PDF_FILENAME,
+            incidentsCount: parsed.incidents.length,
+          },
+          ipAddress: getClientIp(req),
+        });
+
+        const detail = await getReportDetailForUser(created.id, req.dbUser!.id);
+        res.status(201).json(detail);
+      } catch (error: unknown) {
+        console.error('Error importing sample PDF:', error);
+        const message =
+          error instanceof Error ? error.message : 'Erro ao importar relatório modelo.';
+        res.status(500).json({ error: message });
       }
-
-      const buffer = fs.readFileSync(resolvedPath);
-      const parsed = await parseCiospPdf(buffer, SAMPLE_PDF_FILENAME);
-      const analysis = await analyzePoliceReportWithNemotron(
-        buildAnalysisInputFromParsed(parsed)
-      );
-
-      const created = await createFullReport({
-        userId: req.dbUser!.id,
-        fileName: SAMPLE_PDF_FILENAME,
-        ...parsed,
-        ...analysis,
-      });
-
-      const detail = await getReportDetailForUser(created.id, req.dbUser!.id);
-      res.status(201).json(detail);
-    } catch (error: unknown) {
-      console.error('Error importing sample PDF:', error);
-      const message =
-        error instanceof Error ? error.message : 'Erro ao importar relatório modelo.';
-      res.status(500).json({ error: message });
     }
-  });
+  );
 
-  app.post('/api/reports/:id/reanalyze', requireAuth, async (req: AuthRequest, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({ error: 'ID inválido.' });
-    }
-    try {
-      const detail = await getReportDetailForUser(id, req.dbUser!.id);
-      if (!detail) {
-        return res.status(404).json({ error: 'Relatório não encontrado.' });
+  app.post(
+    '/api/reports/:id/reanalyze',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'ID inválido.' });
       }
+      try {
+        const detail = await getReportDetailForUser(id, req.dbUser!.id);
+        if (!detail) {
+          return res.status(404).json({ error: 'Relatório não encontrado.' });
+        }
 
-      const { report, incidents, vehicles, statistics } = detail;
-      const severityRank: Record<string, number> = {
-        critica: 0,
-        alta: 1,
-        media: 2,
-        baixa: 3,
-      };
+        const { report, incidents, vehicles, statistics } = detail;
+        const severityRank: Record<string, number> = {
+          critica: 0,
+          alta: 1,
+          media: 2,
+          baixa: 3,
+        };
 
-      const input: AnalysisInput = {
-        title: report.title,
-        periodStart: report.periodStart,
-        periodEnd: report.periodEnd,
-        ccoName: report.ccoName,
-        totalCalls: report.totalCalls,
-        totalOccurrences: report.totalOccurrences,
-        totalWithDispatch: report.totalWithDispatch,
-        totalWithoutDispatch: report.totalWithoutDispatch,
-        totalUnitsDispatched: report.totalUnitsDispatched,
-        totalFlagrantes: report.totalFlagrantes,
-        avgResponseMinutes: report.avgResponseMinutes,
-        topNatures: statistics
-          .filter((s) => s.dimension === 'natureza_inicial')
-          .sort((a, b) => b.count - a.count)
-          .map((s) => ({ label: s.label, count: s.count })),
-        topNeighborhoods: statistics
-          .filter((s) => s.dimension === 'bairro')
-          .sort((a, b) => b.count - a.count)
-          .map((s) => ({ label: s.label, count: s.count })),
-        battalionDispatch: statistics
-          .filter((s) => s.dimension === 'empenhos_batalhao')
-          .map((s) => ({
-            label: s.label,
-            withDispatch: s.count,
-            withoutDispatch: s.secondaryCount,
-          })),
-        criticalIncidents: [...incidents]
-          .sort(
-            (a, b) =>
-              (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
-          )
-          .slice(0, 20)
-          .map((inc) => ({
-            protocol: inc.protocol,
-            initialNature: inc.initialNature,
-            finalNature: inc.finalNature,
-            battalion: inc.battalion,
-            triggeredAt: inc.triggeredAt,
-            address: inc.address,
-            wasDispatched: inc.wasDispatched,
-            isFlagrante: inc.isFlagrante,
-            finalizationReason: inc.finalizationReason,
-            narrative: inc.narrative,
-            fieldReport: inc.fieldReport,
-          })),
-        vehiclesCount: vehicles.length,
-      };
+        const input: AnalysisInput = {
+          title: report.title,
+          periodStart: report.periodStart,
+          periodEnd: report.periodEnd,
+          ccoName: report.ccoName,
+          totalCalls: report.totalCalls,
+          totalOccurrences: report.totalOccurrences,
+          totalWithDispatch: report.totalWithDispatch,
+          totalWithoutDispatch: report.totalWithoutDispatch,
+          totalUnitsDispatched: report.totalUnitsDispatched,
+          totalFlagrantes: report.totalFlagrantes,
+          avgResponseMinutes: report.avgResponseMinutes,
+          topNatures: statistics
+            .filter((s) => s.dimension === 'natureza_inicial')
+            .sort((a, b) => b.count - a.count)
+            .map((s) => ({ label: s.label, count: s.count })),
+          topNeighborhoods: statistics
+            .filter((s) => s.dimension === 'bairro')
+            .sort((a, b) => b.count - a.count)
+            .map((s) => ({ label: s.label, count: s.count })),
+          battalionDispatch: statistics
+            .filter((s) => s.dimension === 'empenhos_batalhao')
+            .map((s) => ({
+              label: s.label,
+              withDispatch: s.count,
+              withoutDispatch: s.secondaryCount,
+            })),
+          criticalIncidents: [...incidents]
+            .sort(
+              (a, b) =>
+                (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
+            )
+            .slice(0, 20)
+            .map((inc) => ({
+              protocol: inc.protocol,
+              initialNature: inc.initialNature,
+              finalNature: inc.finalNature,
+              battalion: inc.battalion,
+              triggeredAt: inc.triggeredAt,
+              address: inc.address,
+              wasDispatched: inc.wasDispatched,
+              isFlagrante: inc.isFlagrante,
+              finalizationReason: inc.finalizationReason,
+              narrative: inc.narrative,
+              fieldReport: inc.fieldReport,
+            })),
+          vehiclesCount: vehicles.length,
+        };
 
-      const analysis = await analyzePoliceReportWithNemotron(input);
-      const updated = await updateReportAiAnalysis(id, req.dbUser!.id, analysis);
-      res.json({ report: updated });
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Erro ao reanalisar.';
-      res.status(500).json({ error: message });
-    }
-  });
+        const allowExternalAi = req.body?.allowExternalAi === true;
+        const analysis = await analyzePoliceReportWithNemotron(input, { allowExternalAi });
+        const updated = await updateReportAiAnalysis(id, req.dbUser!.id, analysis);
 
-  app.delete('/api/reports/:id', requireAuth, async (req: AuthRequest, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({ error: 'ID inválido.' });
-    }
-    try {
-      const ok = await deleteReportForUser(id, req.dbUser!.id);
-      if (!ok) {
-        return res.status(404).json({ error: 'Relatório não encontrado.' });
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'REPORT_REANALYZE',
+          targetType: 'report',
+          targetId: String(id),
+          details: { aiModelUsed: analysis.aiModelUsed },
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({ report: updated });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : 'Erro ao reanalisar.';
+        res.status(500).json({ error: message });
       }
-      res.json({ deleted: true });
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Erro ao excluir.';
-      res.status(500).json({ error: message });
     }
-  });
+  );
 
-  // Tasks endpoints (kept for DB/API compatibility)
+  app.post(
+    '/api/reports/:id/audit-export',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'ID inválido.' });
+      }
+      const parsed = auditExportSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Parâmetros de exportação inválidos.' });
+      }
+      try {
+        const detail = await getReportDetailForUser(id, req.dbUser!.id);
+        if (!detail) {
+          return res.status(404).json({ error: 'Relatório não encontrado.' });
+        }
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'REPORT_EXPORT',
+          targetType: 'report',
+          targetId: String(id),
+          details: {
+            format: parsed.data.format,
+            fileName: parsed.data.fileName ?? detail.report.fileName,
+            crimeTypes: parsed.data.crimeTypes ?? [],
+          },
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({ authorized: true });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao autorizar exportação.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/reports/:id',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'ID inválido.' });
+      }
+      try {
+        const ok = await deleteReportForUser(id, req.dbUser!.id);
+        if (!ok) {
+          return res.status(404).json({ error: 'Relatório não encontrado.' });
+        }
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'REPORT_DELETE',
+          targetType: 'report',
+          targetId: String(id),
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({ deleted: true });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : 'Erro ao excluir.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  // =========================================================================
+  // Tasks Endpoints (mutations restricted to ADMINISTRADOR / ANALISTA)
+  // =========================================================================
   app.get('/api/tasks', requireAuth, async (req: AuthRequest, res) => {
     try {
       const tasks = await listTasksByUser(req.dbUser!.id);
@@ -458,102 +1338,122 @@ export function createApiApp() {
     }
   });
 
-  app.post('/api/tasks', requireAuth, async (req: AuthRequest, res) => {
-    const parsed = createTaskSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({
-        error: 'Dados inválidos para criação de tarefa.',
-        details: parsed.error.flatten(),
-      });
-    }
-    try {
-      const task = await createTaskForUser({
-        userId: req.dbUser!.id,
-        title: parsed.data.title,
-        description: parsed.data.description ?? null,
-        status: parsed.data.status,
-        priority: parsed.data.priority,
-        category: parsed.data.category,
-        battalion: parsed.data.battalion ?? null,
-        assignee: parsed.data.assignee ?? null,
-        dueDate: parsed.data.dueDate ?? null,
-        reportId: parsed.data.reportId ?? null,
-        incidentProtocol: parsed.data.incidentProtocol ?? null,
-      });
-      res.status(201).json({ task });
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Erro ao criar tarefa.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.post('/api/tasks/batch', requireAuth, async (req: AuthRequest, res) => {
-    const parsed = batchTasksSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({
-        error: 'Lista de tarefas inválida.',
-      });
-    }
-    try {
-      const tasks = await createBatchTasksForUser(
-        parsed.data.tasks.map((t) => ({
+  app.post(
+    '/api/tasks',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      const parsed = createTaskSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: 'Dados inválidos para criação de tarefa.',
+          details: parsed.error.flatten(),
+        });
+      }
+      try {
+        const task = await createTaskForUser({
           userId: req.dbUser!.id,
-          title: t.title,
-          description: t.description ?? null,
-          status: t.status,
-          priority: t.priority,
-          category: t.category,
-          battalion: t.battalion ?? null,
-          assignee: t.assignee ?? null,
-          dueDate: t.dueDate ?? null,
-          reportId: t.reportId ?? null,
-          incidentProtocol: t.incidentProtocol ?? null,
-        }))
-      );
-      res.status(201).json({ tasks });
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Erro ao criar tarefas.';
-      res.status(500).json({ error: message });
-    }
-  });
-
-  app.patch('/api/tasks/:id', requireAuth, async (req: AuthRequest, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({ error: 'ID inválido.' });
-    }
-    const parsed = updateTaskSchema.safeParse(req.body);
-    if (!parsed.success) {
-      return res.status(400).json({ error: 'Campos de atualização inválidos.' });
-    }
-    try {
-      const updated = await updateTaskForUser(id, req.dbUser!.id, parsed.data);
-      if (!updated) {
-        return res.status(404).json({ error: 'Tarefa não encontrada.' });
+          title: parsed.data.title,
+          description: parsed.data.description ?? null,
+          status: parsed.data.status,
+          priority: parsed.data.priority,
+          category: parsed.data.category,
+          battalion: parsed.data.battalion ?? null,
+          assignee: parsed.data.assignee ?? null,
+          dueDate: parsed.data.dueDate ?? null,
+          reportId: parsed.data.reportId ?? null,
+          incidentProtocol: parsed.data.incidentProtocol ?? null,
+        });
+        res.status(201).json({ task });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : 'Erro ao criar tarefa.';
+        res.status(500).json({ error: message });
       }
-      res.json({ task: updated });
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Erro ao atualizar tarefa.';
-      res.status(500).json({ error: message });
     }
-  });
+  );
 
-  app.delete('/api/tasks/:id', requireAuth, async (req: AuthRequest, res) => {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
-      return res.status(400).json({ error: 'ID inválido.' });
-    }
-    try {
-      const ok = await deleteTaskForUser(id, req.dbUser!.id);
-      if (!ok) {
-        return res.status(404).json({ error: 'Tarefa não encontrada.' });
+  app.post(
+    '/api/tasks/batch',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      const parsed = batchTasksSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: 'Lista de tarefas inválida.',
+        });
       }
-      res.json({ deleted: true });
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Erro ao excluir tarefa.';
-      res.status(500).json({ error: message });
+      try {
+        const tasks = await createBatchTasksForUser(
+          parsed.data.tasks.map((t) => ({
+            userId: req.dbUser!.id,
+            title: t.title,
+            description: t.description ?? null,
+            status: t.status,
+            priority: t.priority,
+            category: t.category,
+            battalion: t.battalion ?? null,
+            assignee: t.assignee ?? null,
+            dueDate: t.dueDate ?? null,
+            reportId: t.reportId ?? null,
+            incidentProtocol: t.incidentProtocol ?? null,
+          }))
+        );
+        res.status(201).json({ tasks });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : 'Erro ao criar tarefas.';
+        res.status(500).json({ error: message });
+      }
     }
-  });
+  );
+
+  app.patch(
+    '/api/tasks/:id',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'ID inválido.' });
+      }
+      const parsed = updateTaskSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Campos de atualização inválidos.' });
+      }
+      try {
+        const updated = await updateTaskForUser(id, req.dbUser!.id, parsed.data);
+        if (!updated) {
+          return res.status(404).json({ error: 'Tarefa não encontrada.' });
+        }
+        res.json({ task: updated });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : 'Erro ao atualizar tarefa.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/tasks/:id',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'ID inválido.' });
+      }
+      try {
+        const ok = await deleteTaskForUser(id, req.dbUser!.id);
+        if (!ok) {
+          return res.status(404).json({ error: 'Tarefa não encontrada.' });
+        }
+        res.json({ deleted: true });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : 'Erro ao excluir tarefa.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
 
   return app;
 }

@@ -8,6 +8,7 @@ import {
   serial,
   text,
   timestamp,
+  uuid,
 } from 'drizzle-orm/pg-core';
 
 export interface CriticalHighlight {
@@ -25,13 +26,53 @@ export interface AiRecommendation {
   battalion?: string;
 }
 
+export const profiles = pgTable('profiles', {
+  id: uuid('id').primaryKey(),
+  nomeCompleto: text('nome_completo').notNull(),
+  cpf: text('cpf').unique(),
+  email: text('email').notNull().unique(),
+  matriculaFuncional: text('matricula_funcional'),
+  postoGraduacao: text('posto_graduacao'),
+  unidadeLotacao: text('unidade_lotacao'),
+  perfilAcesso: text('perfil_acesso').notNull().default('CONSULTA'),
+  status: text('status').notNull().default('PENDENTE'),
+  mustChangePassword: boolean('must_change_password').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  ultimoAcesso: timestamp('ultimo_acesso', { withTimezone: true }),
+  createdBy: uuid('created_by'),
+  sessionRevokedAt: timestamp('session_revoked_at', { withTimezone: true }),
+});
+
+export const auditLogs = pgTable('audit_logs', {
+  id: serial('id').primaryKey(),
+  actorProfileId: uuid('actor_profile_id'),
+  actorEmail: text('actor_email'),
+  actorRole: text('actor_role'),
+  action: text('action').notNull(),
+  targetType: text('target_type'),
+  targetId: text('target_id'),
+  details: jsonb('details').$type<Record<string, unknown>>(),
+  ipAddress: text('ip_address'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const legacyUidMigrations = pgTable('legacy_uid_migrations', {
+  id: serial('id').primaryKey(),
+  legacyUid: text('legacy_uid').notNull().unique(),
+  supabaseUid: uuid('supabase_uid').notNull(),
+  migratedBy: uuid('migrated_by').notNull(),
+  notes: text('notes'),
+  migratedAt: timestamp('migrated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
   uid: text('uid').notNull().unique(),
   email: text('email').notNull(),
   displayName: text('display_name'),
   photoUrl: text('photo_url'),
-  role: text('role').notNull().default('analyst'),
+  role: text('role').notNull().default('CONSULTA'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });

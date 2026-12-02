@@ -1,3 +1,47 @@
+export type AccessRole = 'ADMINISTRADOR' | 'ANALISTA' | 'CONSULTA';
+export type UserStatus = 'PENDENTE' | 'ATIVO' | 'INATIVO' | 'BLOQUEADO';
+
+export interface UserProfile {
+  id: string;
+  nomeCompleto: string;
+  cpf: string | null;
+  email: string;
+  matriculaFuncional: string | null;
+  postoGraduacao: string | null;
+  unidadeLotacao: string | null;
+  perfilAcesso: AccessRole;
+  status: UserStatus;
+  mustChangePassword: boolean;
+  createdAt: string;
+  updatedAt: string;
+  ultimoAcesso: string | null;
+  createdBy: string | null;
+  sessionRevokedAt: string | null;
+}
+
+export interface UserPermissions {
+  canImport: boolean;
+  canEdit: boolean;
+  canDelete: boolean;
+  canExport: boolean;
+  canManageUsers: boolean;
+  canViewAudit: boolean;
+  canViewDatabase: boolean;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  actorProfileId: string | null;
+  actorEmail: string | null;
+  actorRole: string | null;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  details: Record<string, unknown> | null;
+  ipAddress: string | null;
+  createdAt: string;
+}
+
 export interface CriticalHighlight {
   protocol: string;
   title: string;
@@ -130,4 +174,5 @@ export interface AiConfigInfo {
   provider: string;
   model: string;
   configured: boolean;
+  authorized: boolean;
 }

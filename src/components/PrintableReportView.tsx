@@ -22,6 +22,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { ReportDetail, ReportIncident } from '../types.ts';
+import { api } from '../lib/api.ts';
 import {
   PRIORITY_CRIME_META,
   PRIORITY_CRIME_ORDER,
@@ -49,6 +50,8 @@ import {
 
 interface PrintableReportViewProps {
   detail: ReportDetail;
+  canExport: boolean;
+  getToken: () => Promise<string>;
   onOpenIncident: (incident: ReportIncident) => void;
 }
 
@@ -60,6 +63,8 @@ interface EnrichedCrimeIncident {
 
 export function PrintableReportView({
   detail,
+  canExport,
+  getToken,
   onOpenIncident,
 }: PrintableReportViewProps) {
   const [enabledTypes, setEnabledTypes] = useState<Record<PriorityCrimeType, boolean>>({
@@ -272,18 +277,28 @@ export function PrintableReportView({
     document.body.removeChild(link);
   };
 
+  const authorizeAndAuditExport = async (format: 'pdf' | 'print', fileName?: string) => {
+    const activeCrimes = PRIORITY_CRIME_ORDER.filter((t) => enabledTypes[t]);
+    await api.auditReportExport(
+      detail.report.id,
+      { format, fileName, crimeTypes: activeCrimes },
+      getToken
+    );
+  };
+
   const handleDownloadPdf = async () => {
-    if (pdfBusyAction) return;
+    if (pdfBusyAction || !canExport) return;
     setFeedback(null);
     setPdfBusyAction('download');
     try {
+      await authorizeAndAuditExport('pdf');
       const { blob, fileName } = await buildRealPdf();
       const url = URL.createObjectURL(blob);
       triggerBlobDownload(url, fileName);
       setTimeout(() => URL.revokeObjectURL(url), 10000);
       setFeedback({
         kind: 'info',
-        text: `PDF vetorial "${fileName}" gerado e salvo com sucesso.`,
+        text: `PDF vetorial "${fileName}" gerado, auditado e salvo com sucesso.`,
       });
     } catch (err: unknown) {
       setFeedback({
@@ -296,10 +311,11 @@ export function PrintableReportView({
   };
 
   const handlePreviewPdf = async () => {
-    if (pdfBusyAction) return;
+    if (pdfBusyAction || !canExport) return;
     setFeedback(null);
     setPdfBusyAction('preview');
     try {
+      await authorizeAndAuditExport('pdf');
       const { blob, fileName } = await buildRealPdf();
       const pages = await renderPdfBlobToImages(blob, 2);
       if (previewPdf?.url) {
@@ -319,10 +335,11 @@ export function PrintableReportView({
   };
 
   const handlePrintPdf = async () => {
-    if (pdfBusyAction) return;
+    if (pdfBusyAction || !canExport) return;
     setFeedback(null);
     setPdfBusyAction('print');
     try {
+      await authorizeAndAuditExport('print');
       const { blob, fileName } = await buildRealPdf();
       const pages = await renderPdfBlobToImages(blob, 2.2);
       const printed = await printRenderedPdfPages(pages, fileName);
@@ -424,47 +441,55 @@ export function PrintableReportView({
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={pdfBusyAction !== null}
-            onClick={handlePreviewPdf}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-medium px-3 py-2 transition-colors disabled:opacity-50 cursor-pointer"
-          >
-            {pdfBusyAction === 'preview' ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
-            ) : (
-              <Eye className="w-3.5 h-3.5 text-[#475569]" />
-            )}
-            Visualizar PDF
-          </button>
+          {canExport ? (
+            <>
+              <button
+                type="button"
+                disabled={pdfBusyAction !== null}
+                onClick={handlePreviewPdf}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-medium px-3 py-2 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {pdfBusyAction === 'preview' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5 text-[#475569]" />
+                )}
+                Visualizar PDF
+              </button>
 
-          <button
-            type="button"
-            disabled={pdfBusyAction !== null}
-            onClick={handlePrintPdf}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-medium px-3 py-2 transition-colors disabled:opacity-50 cursor-pointer"
-          >
-            {pdfBusyAction === 'print' ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
-            ) : (
-              <Printer className="w-3.5 h-3.5 text-[#475569]" />
-            )}
-            Imprimir PDF
-          </button>
+              <button
+                type="button"
+                disabled={pdfBusyAction !== null}
+                onClick={handlePrintPdf}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-xs font-medium px-3 py-2 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {pdfBusyAction === 'print' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#1D4ED8]" />
+                ) : (
+                  <Printer className="w-3.5 h-3.5 text-[#475569]" />
+                )}
+                Imprimir PDF
+              </button>
 
-          <button
-            type="button"
-            disabled={pdfBusyAction !== null}
-            onClick={handleDownloadPdf}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs sm:text-sm font-medium px-4 py-2 transition-colors disabled:opacity-50 cursor-pointer"
-          >
-            {pdfBusyAction === 'download' ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Download className="w-4 h-4" />
-            )}
-            Salvar em PDF
-          </button>
+              <button
+                type="button"
+                disabled={pdfBusyAction !== null}
+                onClick={handleDownloadPdf}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs sm:text-sm font-medium px-4 py-2 transition-colors disabled:opacity-50 cursor-pointer"
+              >
+                {pdfBusyAction === 'download' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Download className="w-4 h-4" />
+                )}
+                Salvar em PDF
+              </button>
+            </>
+          ) : (
+            <span className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs text-amber-800">
+              Perfil Consulta: visualização em tela (exportação e impressão desabilitadas)
+            </span>
+          )}
         </div>
       </div>
 
