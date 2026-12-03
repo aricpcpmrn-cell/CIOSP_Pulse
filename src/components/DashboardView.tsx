@@ -27,6 +27,7 @@ import {
   ReportIncident,
 } from '../types.ts';
 import { CrimeAnalyticsCharts } from './CrimeAnalyticsCharts.tsx';
+import { resolveIncidentLocation } from '../lib/crimeReportUtils.ts';
 
 interface DashboardViewProps {
   detail: ReportDetail;
@@ -118,26 +119,40 @@ export function DashboardView({
       }));
   }, [statistics]);
 
-  // 5. Geo Scatter Plot Data
+  // 5. Geo Scatter Plot Data (prioritizing Narrativa principal -> Lat/Lng)
   const geoPoints = useMemo(() => {
-    return incidents
-      .filter(
-        (i) =>
-          i.latitude !== null &&
-          i.longitude !== null &&
-          Number.isFinite(i.latitude) &&
-          Number.isFinite(i.longitude) &&
-          Math.abs(i.latitude) > 0.1 &&
-          Math.abs(i.longitude) > 0.1
-      )
-      .map((i) => ({
-        x: Number(i.longitude!.toFixed(5)),
-        y: Number(i.latitude!.toFixed(5)),
-        z: i.severity === 'critica' ? 140 : i.severity === 'alta' ? 95 : 55,
-        severity: i.severity,
-        incident: i,
-      }));
-  }, [incidents]);
+    const pts: Array<{
+      x: number;
+      y: number;
+      z: number;
+      severity: ReportIncident['severity'];
+      incident: ReportIncident;
+      resolvedAddress: string | null;
+      resolvedNeighborhood: string;
+    }> = [];
+    for (const i of incidents) {
+      const loc = resolveIncidentLocation(i, statistics);
+      if (
+        loc.latitude !== null &&
+        loc.longitude !== null &&
+        Number.isFinite(loc.latitude) &&
+        Number.isFinite(loc.longitude) &&
+        Math.abs(loc.latitude) > 0.1 &&
+        Math.abs(loc.longitude) > 0.1
+      ) {
+        pts.push({
+          x: Number(loc.longitude.toFixed(5)),
+          y: Number(loc.latitude.toFixed(5)),
+          z: i.severity === 'critica' ? 140 : i.severity === 'alta' ? 95 : 55,
+          severity: i.severity,
+          incident: i,
+          resolvedAddress: loc.address ?? i.address,
+          resolvedNeighborhood: loc.neighborhood,
+        });
+      }
+    }
+    return pts;
+  }, [incidents, statistics]);
 
   // 6. Operational Rankings
   const rankingRows = useMemo(() => {
@@ -557,7 +572,12 @@ export function DashboardView({
                       cursor={{ strokeDasharray: '3 3' }}
                       content={({ active, payload }) => {
                         if (!active || !payload?.length) return null;
-                        const inc = payload[0].payload.incident as ReportIncident;
+                        const pt = payload[0].payload as {
+                          incident: ReportIncident;
+                          resolvedAddress: string | null;
+                          resolvedNeighborhood: string;
+                        };
+                        const inc = pt.incident;
                         return (
                           <div className="bg-white border border-[#CBD5E1] rounded-lg px-3 py-2 text-xs shadow-sm max-w-[230px]">
                             <p className="font-mono font-semibold text-[#0F172A]">{inc.protocol}</p>
@@ -565,7 +585,7 @@ export function DashboardView({
                               {inc.finalNature ?? 'Não classificada'}
                             </p>
                             <p className="text-[#64748B] mt-0.5 truncate">
-                              {inc.battalion ?? 'Sem RA'} · {inc.address ?? 'Sem endereço'}
+                              {pt.resolvedNeighborhood} · {pt.resolvedAddress ?? 'Sem endereço'}
                             </p>
                           </div>
                         );

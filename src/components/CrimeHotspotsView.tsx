@@ -27,6 +27,7 @@ import {
   LeafletMarkerClusterLayer,
 } from './LeafletMapLayers.tsx';
 import { CrimeAnalyticsCharts } from './CrimeAnalyticsCharts.tsx';
+import { resolveIncidentLocation } from '../lib/crimeReportUtils.ts';
 
 interface CrimeHotspotsViewProps {
   detail: ReportDetail;
@@ -88,22 +89,11 @@ function getTimeSlot(hour: number | null): Exclude<TimeSlot, 'todos'> | null {
   return 'noite';
 }
 
-function extractNeighborhoodLabel(address: string | null): string {
-  if (!address) return 'Área sem bairro identificado';
-  const parts = address
-    .split(' - ')
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length >= 3) {
-    const candidate = parts[parts.length - 3];
-    if (candidate && candidate.length > 2 && !/^\d+$/.test(candidate)) {
-      return candidate;
-    }
-  }
-  if (parts.length >= 2) {
-    return parts[0].slice(0, 32);
-  }
-  return address.slice(0, 32);
+interface ResolvedGeoIncident extends ReportIncident {
+  originalIncident: ReportIncident;
+  resolvedNeighborhood: string;
+  resolvedLogradouro: string | null;
+  locationSource: 'narrativa' | 'coordenadas' | 'endereco' | 'indefinido';
 }
 
 export function CrimeHotspotsView({
@@ -144,19 +134,32 @@ export function CrimeHotspotsView({
     [tileProviderId]
   );
 
-  const geoIncidents = useMemo(
-    () =>
-      detail.incidents.filter(
-        (i) =>
-          i.latitude !== null &&
-          i.longitude !== null &&
-          Number.isFinite(i.latitude) &&
-          Number.isFinite(i.longitude) &&
-          Math.abs(i.latitude) > 0.1 &&
-          Math.abs(i.longitude) > 0.1
-      ),
-    [detail.incidents]
-  );
+  const geoIncidents = useMemo<ResolvedGeoIncident[]>(() => {
+    const resolved: ResolvedGeoIncident[] = [];
+    for (const inc of detail.incidents) {
+      const loc = resolveIncidentLocation(inc, detail.statistics);
+      if (
+        loc.latitude !== null &&
+        loc.longitude !== null &&
+        Number.isFinite(loc.latitude) &&
+        Number.isFinite(loc.longitude) &&
+        Math.abs(loc.latitude) > 0.1 &&
+        Math.abs(loc.longitude) > 0.1
+      ) {
+        resolved.push({
+          ...inc,
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+          address: loc.address ?? inc.address,
+          originalIncident: inc,
+          resolvedNeighborhood: loc.neighborhood,
+          resolvedLogradouro: loc.logradouro,
+          locationSource: loc.source,
+        });
+      }
+    }
+    return resolved;
+  }, [detail.incidents, detail.statistics]);
 
   const battalions = useMemo(() => {
     const unique: Record<string, true> = {};
@@ -224,7 +227,7 @@ export function CrimeHotspotsView({
         size: inc.severity === 'critica' ? 16 : inc.severity === 'alta' ? 14 : 12,
         isCritical: inc.severity === 'critica' || inc.severity === 'alta',
         title: `${inc.finalNature ?? 'Não classificada'} (${inc.protocol})`,
-        popupSubtitle: inc.protocol,
+        popupSubtitle: `${inc.protocol} · ${inc.resolvedNeighborhood}`,
         popupTitle: inc.finalNature ?? 'Não classificada',
         popupMeta: `${inc.battalion ?? 'CIOSP'} · Gravidade ${SEVERITY_LABEL[inc.severity]}${
           inc.isFlagrante ? ' · Flagrante' : ''
@@ -232,8 +235,8 @@ export function CrimeHotspotsView({
         popupAddress: inc.address ?? 'Endereço não informado',
         popupFooter: `${inc.triggeredAt ?? '-'} · ${
           inc.wasDispatched ? 'Com empenho' : 'Sem empenho'
-        }`,
-        payload: inc,
+        }${inc.locationSource === 'narrativa' ? ' · Local via Narrativa' : ''}`,
+        payload: inc.originalIncident,
       })),
     [filteredIncidents]
   );
@@ -280,7 +283,10 @@ export function CrimeHotspotsView({
       b.natureCounts[finalNat] = (b.natureCounts[finalNat] ?? 0) + 1;
       const bat = inc.battalion ?? 'CIOSP';
       b.battalionCounts[bat] = (b.battalionCounts[bat] ?? 0) + 1;
-      const area = extractNeighborhoodLabel(inc.address);
+      const area =
+        inc.locationSource === 'narrativa' && inc.resolvedLogradouro
+          ? `${inc.resolvedLogradouro} (${inc.resolvedNeighborhood})`
+          : inc.resolvedNeighborhood || 'Área sem bairro identificado';
       b.areaCounts[area] = (b.areaCounts[area] ?? 0) + 1;
     });
 

@@ -28,7 +28,7 @@ import {
   PRIORITY_CRIME_ORDER,
   PriorityCrimeType,
   classifyPriorityCrime,
-  resolveIncidentNeighborhood,
+  resolveIncidentLocation,
 } from '../lib/crimeReportUtils.ts';
 import type { RenderedPdfPage } from '../lib/pdfPageRenderer.ts';
 import {
@@ -56,6 +56,10 @@ interface EnrichedCrimeIncident {
   incident: ReportIncident;
   crimeType: PriorityCrimeType;
   neighborhood: string;
+  address: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  locationSource: 'narrativa' | 'coordenadas' | 'endereco' | 'indefinido';
 }
 
 export function PrintableReportView({
@@ -71,6 +75,7 @@ export function PrintableReportView({
     furto: true,
     arrombamento: true,
     homicidio: true,
+    tentativa_homicidio: true,
   });
   const [chartMode, setChartMode] = useState<'empilhado' | 'total'>('empilhado');
   const [clusterMarkers, setClusterMarkers] = useState<boolean>(false);
@@ -106,14 +111,22 @@ export function PrintableReportView({
     });
   };
 
-  // All incidents matching ROUBO, FURTO, ARROMBAMENTO, or HOMICIDIO
+  // All incidents matching ROUBO, FURTO, ARROMBAMENTO, HOMICÍDIO, or TENTATIVA DE HOMICÍDIO
   const allPriorityIncidents = useMemo<EnrichedCrimeIncident[]>(() => {
     const result: EnrichedCrimeIncident[] = [];
     for (const incident of detail.incidents) {
       const crimeType = classifyPriorityCrime(incident);
       if (!crimeType) continue;
-      const neighborhood = resolveIncidentNeighborhood(incident, detail.statistics);
-      result.push({ incident, crimeType, neighborhood });
+      const loc = resolveIncidentLocation(incident, detail.statistics);
+      result.push({
+        incident,
+        crimeType,
+        neighborhood: loc.neighborhood,
+        address: loc.address ?? incident.address,
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        locationSource: loc.source,
+      });
     }
     return result;
   }, [detail.incidents, detail.statistics]);
@@ -126,22 +139,22 @@ export function PrintableReportView({
   const geoItems = useMemo(
     () =>
       filteredItems.filter(
-        ({ incident }) =>
-          incident.latitude !== null &&
-          incident.longitude !== null &&
-          Number.isFinite(incident.latitude) &&
-          Number.isFinite(incident.longitude) &&
-          Math.abs(incident.latitude) > 0.1 &&
-          Math.abs(incident.longitude) > 0.1
+        ({ latitude, longitude }) =>
+          latitude !== null &&
+          longitude !== null &&
+          Number.isFinite(latitude) &&
+          Number.isFinite(longitude) &&
+          Math.abs(latitude) > 0.1 &&
+          Math.abs(longitude) > 0.1
       ),
     [filteredItems]
   );
 
   const mapPoints = useMemo(
     () =>
-      geoItems.map(({ incident }) => ({
-        lat: incident.latitude!,
-        lng: incident.longitude!,
+      geoItems.map(({ latitude, longitude }) => ({
+        lat: latitude!,
+        lng: longitude!,
       })),
     [geoItems]
   );
@@ -157,20 +170,30 @@ export function PrintableReportView({
     () =>
       geoItems.map((item) => {
         const meta = PRIORITY_CRIME_META[item.crimeType];
+        const sourceTag =
+          item.locationSource === 'narrativa' ? ' · Local via Narrativa' : '';
         return {
           id: item.incident.id,
-          lat: item.incident.latitude!,
-          lng: item.incident.longitude!,
+          lat: item.latitude!,
+          lng: item.longitude!,
           color: meta.color,
-          size: item.crimeType === 'homicidio' ? 24 : 20,
+          size:
+            item.crimeType === 'homicidio'
+              ? 24
+              : item.crimeType === 'tentativa_homicidio'
+                ? 22
+                : 20,
           glyph: meta.glyph,
-          isCritical: item.crimeType === 'homicidio' || item.crimeType === 'roubo',
+          isCritical:
+            item.crimeType === 'homicidio' ||
+            item.crimeType === 'tentativa_homicidio' ||
+            item.crimeType === 'roubo',
           title: `${meta.label}: ${item.incident.finalNature ?? 'Não classificada'} (${item.neighborhood})`,
           popupSubtitle: `${meta.label.toUpperCase()} · ${item.neighborhood}`,
           popupTitle: item.incident.finalNature ?? 'Não classificada',
           popupMeta: item.incident.protocol,
-          popupAddress: item.incident.address ?? 'Endereço não informado',
-          popupFooter: `${item.incident.triggeredAt ?? '-'} · ${item.incident.battalion ?? 'CIOSP'}`,
+          popupAddress: item.address ?? 'Endereço não informado',
+          popupFooter: `${item.incident.triggeredAt ?? '-'} · ${item.incident.battalion ?? 'CIOSP'}${sourceTag}`,
           payload: item.incident,
         };
       }),
@@ -183,6 +206,7 @@ export function PrintableReportView({
       furto: 0,
       arrombamento: 0,
       homicidio: 0,
+      tentativa_homicidio: 0,
     };
     filteredItems.forEach((item) => {
       counts[item.crimeType] += 1;
@@ -190,7 +214,7 @@ export function PrintableReportView({
     return counts;
   }, [filteredItems]);
 
-  // Top 10 Neighborhoods for the 4 priority crime types (Column Chart)
+  // Top 10 Neighborhoods for the 5 distinct priority crime types (Column Chart)
   const top10Neighborhoods = useMemo(() => {
     const byBairro: Record<
       string,
@@ -201,6 +225,7 @@ export function PrintableReportView({
         furto: number;
         arrombamento: number;
         homicidio: number;
+        tentativa_homicidio: number;
         total: number;
       }
     > = {};
@@ -215,6 +240,7 @@ export function PrintableReportView({
           furto: 0,
           arrombamento: 0,
           homicidio: 0,
+          tentativa_homicidio: 0,
           total: 0,
         };
       }
@@ -223,7 +249,13 @@ export function PrintableReportView({
     });
 
     return Object.values(byBairro)
-      .sort((a, b) => b.total - a.total || b.homicidio - a.homicidio || b.roubo - a.roubo)
+      .sort(
+        (a, b) =>
+          b.total - a.total ||
+          b.homicidio - a.homicidio ||
+          b.tentativa_homicidio - a.tentativa_homicidio ||
+          b.roubo - a.roubo
+      )
       .slice(0, 10);
   }, [filteredItems]);
 
@@ -244,8 +276,8 @@ export function PrintableReportView({
       try {
         osmMapDataUrl = await renderOsmMapToDataUrl(
           geoItems.slice(0, 120).map((g) => ({
-            lat: g.incident.latitude!,
-            lng: g.incident.longitude!,
+            lat: g.latitude!,
+            lng: g.longitude!,
             type: g.crimeType,
           }))
         );
@@ -539,7 +571,7 @@ export function PrintableReportView({
                 Relatório de Ocorrências Prioritárias
               </h2>
               <p className="text-xs text-[#475569] mt-0.5">
-                Recorte exclusivo: Roubo · Furto · Arrombamento · Homicídios
+                Recorte exclusivo: Roubo · Furto · Arrombamento · Homicídio · Tent. de Homicídio
               </p>
             </div>
           </div>
@@ -555,8 +587,8 @@ export function PrintableReportView({
           </div>
         </header>
 
-        {/* 5-Column Summary Strip */}
-        <section className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+        {/* 6-Column Summary Strip */}
+        <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           <div className="border border-[#E2E8F0] rounded-lg p-3.5 bg-[#F8FAFC]">
             <p className="text-[11px] font-medium text-[#64748B]">Total Prioritárias</p>
             <p className="mt-1 font-display text-2xl font-bold text-[#0F172A] tabular-nums">
@@ -602,7 +634,7 @@ export function PrintableReportView({
             <div className="flex items-center gap-2">
               <MapPin className="w-4 h-4 text-[#1D4ED8]" />
               <h3 className="font-display text-sm font-semibold text-[#0F172A]">
-                1. Mapa Georreferenciado — Roubo, Furto, Arrombamento e Homicídios
+                1. Mapa Georreferenciado — Roubo, Furto, Arrombamento, Homicídio e Tent. de Homicídio
               </h3>
             </div>
             <div className="flex items-center gap-4">
@@ -675,7 +707,7 @@ export function PrintableReportView({
               })}
             </div>
             <span className="text-[11px] text-[#64748B]">
-              Base OpenStreetMap · Coordenadas GPS do relatório importado
+              Base OpenStreetMap · Prioridade: Narrativa principal (Logradouro/Bairro) → Lat/Lng
             </span>
           </div>
         </section>
@@ -687,11 +719,11 @@ export function PrintableReportView({
               <div className="flex items-center gap-2">
                 <BarChart2 className="w-4 h-4 text-[#1D4ED8]" />
                 <h3 className="font-display text-sm font-semibold text-[#0F172A]">
-                  2. Top 10 Bairros — Maiores Índices (Roubo, Furto, Arrombamento e Homicídios)
+                  2. Top 10 Bairros — Maiores Índices (Roubo, Furto, Arrombamento, Homicídio e Tent. de Homicídio)
                 </h3>
               </div>
               <p className="text-xs text-[#64748B] mt-0.5">
-                Gráfico em colunas ordenando os bairros com maior concentração das 4 tipologias prioritárias
+                Gráfico em colunas ordenando os bairros com maior concentração das tipologias prioritárias (com Homicídio e Tentativa de Homicídio separados)
               </p>
             </div>
           </div>
@@ -777,6 +809,17 @@ export function PrintableReportView({
                             stackId="crimes"
                             fill={PRIORITY_CRIME_META.homicidio.color}
                             maxBarSize={44}
+                            radius={enabledTypes.tentativa_homicidio ? [0, 0, 0, 0] : [4, 4, 0, 0]}
+                            isAnimationActive={false}
+                          />
+                        )}
+                        {enabledTypes.tentativa_homicidio && (
+                          <Bar
+                            dataKey="tentativa_homicidio"
+                            name="Tent. de Homicídio"
+                            stackId="crimes"
+                            fill={PRIORITY_CRIME_META.tentativa_homicidio.color}
+                            maxBarSize={44}
                             radius={[4, 4, 0, 0]}
                             isAnimationActive={false}
                           />
@@ -855,7 +898,7 @@ export function PrintableReportView({
               3. Relação Nominal das Ocorrências Filtradas ({filteredItems.length})
             </h3>
             <span className="text-[11px] text-[#64748B]">
-              Roubo · Furto · Arrombamento · Homicídios
+              Roubo · Furto · Arrombamento · Homicídio · Tent. de Homicídio
             </span>
           </div>
 
@@ -879,7 +922,7 @@ export function PrintableReportView({
                     </td>
                   </tr>
                 ) : (
-                  filteredItems.map(({ incident, crimeType, neighborhood }) => {
+                  filteredItems.map(({ incident, crimeType, neighborhood, address }) => {
                     const meta = PRIORITY_CRIME_META[crimeType];
                     return (
                       <tr
@@ -912,7 +955,7 @@ export function PrintableReportView({
                           {neighborhood}
                         </td>
                         <td className="py-2.5 px-2 text-[#475569] max-w-[260px]">
-                          {incident.address ?? '—'}
+                          {address ?? '—'}
                         </td>
                         <td className="py-2.5 pl-2 pr-4 text-right font-mono text-[11px] text-[#334155] whitespace-nowrap">
                           {incident.battalion ?? '—'}

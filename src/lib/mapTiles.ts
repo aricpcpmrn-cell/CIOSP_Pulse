@@ -240,7 +240,8 @@ export async function renderOsmMapToDataUrl(
     furto: 1,
     arrombamento: 2,
     roubo: 3,
-    homicidio: 4,
+    tentativa_homicidio: 4,
+    homicidio: 5,
   };
   const orderedPins = [...pins].sort((a, b) => rank[a.type] - rank[b.type]);
 
@@ -248,7 +249,7 @@ export async function renderOsmMapToDataUrl(
     const px = lngToTileX(pin.lng, zoom) * TILE_SIZE - topLeftWorldX;
     const py = latToTileY(pin.lat, zoom) * TILE_SIZE - topLeftWorldY;
     const meta = PRIORITY_CRIME_META[pin.type];
-    const radius = pin.type === 'homicidio' ? 15 : 12;
+    const radius = pin.type === 'homicidio' || pin.type === 'tentativa_homicidio' ? 14 : 12;
 
     // Subtle drop shadow
     ctx.save();

@@ -8,6 +8,7 @@ import {
   X,
 } from 'lucide-react';
 import { ReportIncident, ReportVehicle } from '../types.ts';
+import { resolveIncidentLocation } from '../lib/crimeReportUtils.ts';
 
 interface IncidentsViewProps {
   incidents: ReportIncident[];
@@ -50,6 +51,19 @@ export function IncidentsView({
     return Array.from(set).sort();
   }, [incidents]);
 
+  const resolvedById = useMemo(() => {
+    const map = new Map<number, ReturnType<typeof resolveIncidentLocation>>();
+    for (const inc of incidents) {
+      map.set(inc.id, resolveIncidentLocation(inc));
+    }
+    return map;
+  }, [incidents]);
+
+  const activeLocation = useMemo(
+    () => (activeIncident ? resolvedById.get(activeIncident.id) ?? null : null),
+    [activeIncident, resolvedById]
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return incidents.filter((inc) => {
@@ -59,16 +73,19 @@ export function IncidentsView({
       if (dispatchFilter === 'sem' && inc.wasDispatched) return false;
       if (dispatchFilter === 'flagrante' && !inc.isFlagrante) return false;
       if (!q) return true;
+      const loc = resolvedById.get(inc.id);
       return (
         inc.protocol.toLowerCase().includes(q) ||
         (inc.finalNature ?? '').toLowerCase().includes(q) ||
         (inc.finalGroup ?? '').toLowerCase().includes(q) ||
         (inc.address ?? '').toLowerCase().includes(q) ||
+        (loc?.address ?? '').toLowerCase().includes(q) ||
+        (loc?.neighborhood ?? '').toLowerCase().includes(q) ||
         (inc.battalion ?? '').toLowerCase().includes(q) ||
         (inc.narrative ?? '').toLowerCase().includes(q)
       );
     });
-  }, [incidents, search, severityFilter, battalionFilter, dispatchFilter]);
+  }, [incidents, search, severityFilter, battalionFilter, dispatchFilter, resolvedById]);
 
   const linkedVehicles = useMemo(() => {
     if (!activeIncident) return [];
@@ -184,6 +201,8 @@ export function IncidentsView({
                 filtered.map((inc) => {
                   const sev = SEVERITY_META[inc.severity];
                   const isSelected = activeIncident?.id === inc.id;
+                  const loc = resolvedById.get(inc.id);
+                  const displayAddress = loc?.address ?? inc.address ?? 'Endereço não especificado';
                   return (
                     <tr
                       key={inc.id}
@@ -211,13 +230,14 @@ export function IncidentsView({
                           {inc.finalGroup ?? inc.finalizationReason ?? inc.status ?? '—'}
                         </p>
                       </td>
-                      <td className="py-3.5 px-3 max-w-[240px]">
-                        <p className="text-xs font-medium text-[#0F172A]">
-                          {inc.battalion ?? 'Sem batalhão'}
+                      <td className="py-3.5 px-3 max-w-[260px]">
+                        <p className="text-xs font-medium text-[#0F172A] truncate">
+                          {loc?.neighborhood ?? inc.battalion ?? 'Sem batalhão'}
+                          {inc.battalion ? ` · ${inc.battalion}` : ''}
                           {inc.isFlagrante ? ' · Flagrante' : ''}
                         </p>
                         <p className="text-xs text-[#64748B] truncate mt-0.5">
-                          {inc.address ?? 'Endereço não especificado'}
+                          {displayAddress}
                         </p>
                       </td>
                       <td className="py-3.5 px-3">
@@ -311,13 +331,26 @@ export function IncidentsView({
                     <MapPin className="w-3.5 h-3.5" /> Localização
                   </p>
                   <p className="text-[#0F172A] leading-snug">
-                    {activeIncident.address ?? 'Não informado'}
+                    {activeLocation?.address ?? activeIncident.address ?? 'Não informado'}
                   </p>
-                  {activeIncident.latitude !== null && activeIncident.longitude !== null && (
-                    <p className="font-mono text-[#64748B] tabular-nums">
-                      GPS: {activeIncident.latitude.toFixed(5)}, {activeIncident.longitude.toFixed(5)}
+                  {activeLocation && (
+                    <p className="text-[11px] text-[#475569]">
+                      Bairro: <span className="font-medium text-[#0F172A]">{activeLocation.neighborhood}</span>
+                      {' · '}
+                      {activeLocation.source === 'narrativa'
+                        ? 'Prioridade: Narrativa principal'
+                        : activeLocation.source === 'coordenadas'
+                          ? 'Georreferenciamento por Lat/Lng'
+                          : 'Endereço registrado'}
                     </p>
                   )}
+                  {(activeLocation?.latitude ?? activeIncident.latitude) !== null &&
+                    (activeLocation?.longitude ?? activeIncident.longitude) !== null && (
+                      <p className="font-mono text-[#64748B] tabular-nums">
+                        GPS: {(activeLocation?.latitude ?? activeIncident.latitude)!.toFixed(5)},{' '}
+                        {(activeLocation?.longitude ?? activeIncident.longitude)!.toFixed(5)}
+                      </p>
+                    )}
                 </div>
 
                 <div className="space-y-1">

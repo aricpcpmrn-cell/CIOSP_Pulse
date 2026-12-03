@@ -5,6 +5,8 @@ import {
   computeFinalizedSummaryMetrics,
   isCountableIncident,
 } from './incidentFilter.ts';
+import { resolveIncidentNeighborhood } from './crimeReportUtils.ts';
+import { applyNarrativeLocationPrecedence } from './narrativeGeocoder.ts';
 
 // Pre-register the legacy worker handler on globalThis so pdfjs-dist runs its
 // fake worker directly in-process without dynamically importing workerSrc
@@ -992,7 +994,16 @@ export async function parseCiospPdf(
   }
 
   // Keep strictly occurrences with Situação: Finalizado AND recorded Naturezas Finais
-  const finalizedIncidents = incidents.filter((inc) => isCountableIncident(inc));
+  const rawFinalizedIncidents = incidents.filter((inc) => isCountableIncident(inc));
+  const knownSummaryBairros = summaryData.statistics
+    .filter((s) => s.dimension === 'bairro' && s.label.trim().length > 2)
+    .map((s) => s.label.trim());
+
+  // Prioritize Logradouro/Bairro from Narrativa principal; fallback strictly to Lat/Lng
+  const finalizedIncidents = await applyNarrativeLocationPrecedence(
+    rawFinalizedIncidents,
+    knownSummaryBairros
+  );
   const finalizedProtocols = new Set(finalizedIncidents.map((inc) => inc.protocol));
 
   // Deduplicate vehicles by plate + protocol and keep only those linked to finalized occurrences
@@ -1005,10 +1016,31 @@ export async function parseCiospPdf(
     return true;
   });
 
-  const statistics = buildFinalizedStatistics(
-    finalizedIncidents,
-    summaryData.statistics
+  // Recompute bairro counts directly from finalized incidents using Narrative -> Lat/Lng precedence
+  const nonBairroSummaryStats = summaryData.statistics.filter(
+    (s) => s.dimension !== 'bairro'
   );
+  const bairroMap = new Map<string, number>();
+  for (const inc of finalizedIncidents) {
+    const bairro = resolveIncidentNeighborhood(inc, summaryData.statistics);
+    if (bairro) {
+      bairroMap.set(bairro, (bairroMap.get(bairro) ?? 0) + 1);
+    }
+  }
+  const rebuiltBairroStats: ParsedStatistic[] = Array.from(bairroMap.entries()).map(
+    ([label, count]) => ({
+      dimension: 'bairro',
+      groupName: 'Natal - RN',
+      label,
+      count,
+      secondaryCount: 0,
+    })
+  );
+
+  const statistics = buildFinalizedStatistics(finalizedIncidents, [
+    ...nonBairroSummaryStats,
+    ...rebuiltBairroStats,
+  ]);
 
   const {
     totalCalls,

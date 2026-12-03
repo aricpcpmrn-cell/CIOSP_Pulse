@@ -9,6 +9,8 @@ import {
   hasFinalNature,
   isFinalizedIncidentStatus,
 } from './incidentFilter.ts';
+import { resolveIncidentNeighborhood } from './crimeReportUtils.ts';
+import { applyNarrativeLocationPrecedence } from './narrativeGeocoder.ts';
 
 function normalizeKey(raw: string): string {
   return raw
@@ -584,6 +586,18 @@ export async function parseCiospSpreadsheet(
     }
   });
 
+  const knownBairros = Object.keys(neighborhoodCounts);
+  const enrichedIncidents = await applyNarrativeLocationPrecedence(incidents, knownBairros);
+
+  const statHint = knownBairros.map((label) => ({ dimension: 'bairro', label }));
+  const resolvedNeighborhoodCounts: Record<string, number> = {};
+  for (const inc of enrichedIncidents) {
+    const b = resolveIncidentNeighborhood(inc, statHint);
+    if (b) {
+      resolvedNeighborhoodCounts[b] = (resolvedNeighborhoodCounts[b] ?? 0) + 1;
+    }
+  }
+
   const statistics: ParsedStatistic[] = [
     ...Object.entries(finalNatureCounts).map(([label, count]) => ({
       dimension: 'natureza_final',
@@ -592,7 +606,7 @@ export async function parseCiospSpreadsheet(
       count,
       secondaryCount: 0,
     })),
-    ...Object.entries(neighborhoodCounts).map(([label, count]) => ({
+    ...Object.entries(resolvedNeighborhoodCounts).map(([label, count]) => ({
       dimension: 'bairro',
       groupName: null,
       label,
@@ -630,15 +644,18 @@ export async function parseCiospSpreadsheet(
     ccoName: sheetName,
     rcapName: null,
     totalPages: 1,
-    totalCalls: incidents.length,
-    totalOccurrences: incidents.length,
+    totalCalls: enrichedIncidents.length,
+    totalOccurrences: enrichedIncidents.length,
     totalWithDispatch,
     totalWithoutDispatch,
-    totalUnitsDispatched: incidents.reduce((acc, i) => acc + i.dispatchedUnits.length, 0),
+    totalUnitsDispatched: enrichedIncidents.reduce(
+      (acc, i) => acc + i.dispatchedUnits.length,
+      0
+    ),
     totalFlagrantes,
     avgResponseMinutes: null,
     rawFilters: [`Arquivo: ${fileName}`, `Aba: ${sheetName}`],
-    incidents,
+    incidents: enrichedIncidents,
     vehicles,
     statistics,
   };

@@ -11,6 +11,9 @@ export interface PdfCrimeItem {
   incident: ReportIncident;
   crimeType: PriorityCrimeType;
   neighborhood: string;
+  address?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
 }
 
 export interface PdfNeighborhoodBar {
@@ -19,6 +22,7 @@ export interface PdfNeighborhoodBar {
   furto: number;
   arrombamento: number;
   homicidio: number;
+  tentativa_homicidio: number;
   total: number;
 }
 
@@ -38,6 +42,7 @@ const CRIME_RGB: Record<PriorityCrimeType, RgbTuple> = {
   furto: [245, 158, 11],
   arrombamento: [139, 92, 246],
   homicidio: [153, 27, 27],
+  tentativa_homicidio: [234, 88, 12],
 };
 
 function sanitizePdfText(value: string | null | undefined): string {
@@ -78,9 +83,9 @@ function drawVectorFallbackMap(
   let maxLat = -90;
   let minLng = 180;
   let maxLng = -180;
-  geoItems.forEach(({ incident }) => {
-    const lat = incident.latitude!;
-    const lng = incident.longitude!;
+  geoItems.forEach((item) => {
+    const lat = item.latitude ?? item.incident.latitude!;
+    const lng = item.longitude ?? item.incident.longitude!;
     if (lat < minLat) minLat = lat;
     if (lat > maxLat) maxLat = lat;
     if (lng < minLng) minLng = lng;
@@ -131,12 +136,15 @@ function drawVectorFallbackMap(
 
   // Group neighborhood centroids to print subtle neighborhood context labels
   const neighborhoodCenters: Record<string, { sumLat: number; sumLng: number; count: number }> = {};
-  geoItems.forEach(({ incident, neighborhood }) => {
+  geoItems.forEach((item) => {
+    const { neighborhood } = item;
+    const lat = item.latitude ?? item.incident.latitude!;
+    const lng = item.longitude ?? item.incident.longitude!;
     if (!neighborhoodCenters[neighborhood]) {
       neighborhoodCenters[neighborhood] = { sumLat: 0, sumLng: 0, count: 0 };
     }
-    neighborhoodCenters[neighborhood].sumLat += incident.latitude!;
-    neighborhoodCenters[neighborhood].sumLng += incident.longitude!;
+    neighborhoodCenters[neighborhood].sumLat += lat;
+    neighborhoodCenters[neighborhood].sumLng += lng;
     neighborhoodCenters[neighborhood].count += 1;
   });
 
@@ -159,15 +167,20 @@ function drawVectorFallbackMap(
       furto: 1,
       arrombamento: 2,
       roubo: 3,
-      homicidio: 4,
+      tentativa_homicidio: 4,
+      homicidio: 5,
     };
     return rank[a.crimeType] - rank[b.crimeType];
   });
 
-  ordered.forEach(({ incident, crimeType }) => {
-    const { px, py } = project(incident.latitude!, incident.longitude!);
+  ordered.forEach((item) => {
+    const { crimeType } = item;
+    const { px, py } = project(
+      item.latitude ?? item.incident.latitude!,
+      item.longitude ?? item.incident.longitude!
+    );
     const rgb = CRIME_RGB[crimeType];
-    const radius = crimeType === 'homicidio' ? 3.2 : 2.6;
+    const radius = crimeType === 'homicidio' || crimeType === 'tentativa_homicidio' ? 3.1 : 2.6;
 
     doc.setFillColor(rgb[0], rgb[1], rgb[2]);
     doc.setDrawColor(255, 255, 255);
@@ -315,17 +328,17 @@ function drawVectorColumnChart(
     doc.setTextColor(29, 78, 216);
     doc.text('TOTAL DE OCORRÊNCIAS PRIORITÁRIAS', x + w / 2 - 17.5, legendY);
   } else {
-    const itemSpacing = 33;
+    const itemSpacing = Math.min(34, (w - 4) / Math.max(activeTypes.length, 1));
     const totalLegendW = activeTypes.length * itemSpacing;
-    let lx = x + (w - totalLegendW) / 2 + 2;
+    let lx = x + (w - totalLegendW) / 2 + 1;
     activeTypes.forEach((type) => {
       const rgb = CRIME_RGB[type];
       doc.setFillColor(rgb[0], rgb[1], rgb[2]);
-      doc.rect(lx, legendY - 2.3, 3.2, 2.4, 'F');
+      doc.rect(lx, legendY - 2.3, 3.0, 2.3, 'F');
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(6.8);
+      doc.setFontSize(6.2);
       doc.setTextColor(rgb[0], rgb[1], rgb[2]);
-      doc.text(PRIORITY_CRIME_META[type].pluralLabel.toUpperCase(), lx + 4.4, legendY);
+      doc.text(PRIORITY_CRIME_META[type].pluralLabel.toUpperCase(), lx + 4.0, legendY);
       lx += itemSpacing;
     });
   }
@@ -354,20 +367,24 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
     furto: 0,
     arrombamento: 0,
     homicidio: 0,
+    tentativa_homicidio: 0,
   };
   items.forEach((it) => {
     countsByType[it.crimeType] += 1;
   });
 
-  const geoItems = items.filter(
-    ({ incident }) =>
-      incident.latitude !== null &&
-      incident.longitude !== null &&
-      Number.isFinite(incident.latitude) &&
-      Number.isFinite(incident.longitude) &&
-      Math.abs(incident.latitude) > 0.1 &&
-      Math.abs(incident.longitude) > 0.1
-  );
+  const geoItems = items.filter((item) => {
+    const lat = item.latitude ?? item.incident.latitude;
+    const lng = item.longitude ?? item.incident.longitude;
+    return (
+      lat !== null &&
+      lng !== null &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      Math.abs(lat) > 0.1 &&
+      Math.abs(lng) > 0.1
+    );
+  });
 
   // ================= PAGE 1: OFFICIAL HEADER =================
   let cursorY = margin;
@@ -431,9 +448,8 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
   doc.line(margin, cursorY, pageW - margin, cursorY);
   cursorY += 4.5;
 
-  // ================= 5-COLUMN KPI SUMMARY STRIP =================
-  const kpiGap = 2.5;
-  const kpiW = (contentW - kpiGap * 4) / 5;
+  // ================= DYNAMIC KPI SUMMARY STRIP =================
+  const kpiGap = 2.2;
   const kpiH = 18;
 
   const kpiCards: Array<{
@@ -463,6 +479,8 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
       fillBg: [255, 255, 255] as RgbTuple,
     })),
   ];
+
+  const kpiW = (contentW - kpiGap * (kpiCards.length - 1)) / kpiCards.length;
 
   kpiCards.forEach((card, i) => {
     const cx = margin + i * (kpiW + kpiGap);
@@ -514,7 +532,7 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
   doc.setFontSize(8.5);
   doc.setTextColor(15, 23, 42);
   doc.text(
-    '1. Mapa Georreferenciado - Roubo, Furto, Arrombamento e Homicídios',
+    '1. Mapa Georreferenciado - Roubo, Furto, Arrombamento, Homicídio e Tent. de Homicídio',
     margin + 3.5,
     cursorY + 5.1
   );
@@ -543,28 +561,29 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
   doc.setDrawColor(226, 232, 240);
   doc.line(margin, mapLegendY, pageW - margin, mapLegendY);
 
-  let mlx = margin + 4;
+  let mlx = margin + 3.5;
+  const legendStep = Math.min(31.5, (contentW - 36) / PRIORITY_CRIME_ORDER.length);
   PRIORITY_CRIME_ORDER.forEach((type) => {
     const rgb = CRIME_RGB[type];
     const meta = PRIORITY_CRIME_META[type];
     doc.setFillColor(rgb[0], rgb[1], rgb[2]);
-    doc.circle(mlx + 1.8, mapLegendY + 3.8, 2.1, 'F');
+    doc.circle(mlx + 1.6, mapLegendY + 3.8, 1.9, 'F');
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(5.5);
+    doc.setFontSize(5.2);
     doc.setTextColor(255, 255, 255);
-    doc.text(meta.glyph, mlx + 1.8, mapLegendY + 5.2, { align: 'center' });
+    doc.text(meta.glyph, mlx + 1.6, mapLegendY + 5.0, { align: 'center' });
 
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.2);
+    doc.setFontSize(6.4);
     doc.setTextColor(51, 65, 85);
-    doc.text(`${meta.label} (${countsByType[type]})`, mlx + 5.2, mapLegendY + 4.9);
-    mlx += 36;
+    doc.text(`${meta.label} (${countsByType[type]})`, mlx + 4.4, mapLegendY + 4.8);
+    mlx += legendStep;
   });
 
   doc.setFont('helvetica', 'normal');
-  doc.setFontSize(6.5);
+  doc.setFontSize(6.2);
   doc.setTextColor(100, 116, 139);
-  doc.text('Coordenadas GPS · CIOSP', pageW - margin - 3.5, mapLegendY + 4.9, { align: 'right' });
+  doc.text('Narrativa / GPS · CIOSP', pageW - margin - 3.0, mapLegendY + 4.8, { align: 'right' });
 
   cursorY += mapBoxH + 5;
 
@@ -581,7 +600,7 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
   doc.setFontSize(8.5);
   doc.setTextColor(15, 23, 42);
   doc.text(
-    '2. Top 10 Bairros - Maiores Índices (Roubo, Furto, Arrombamento e Homicídios)',
+    '2. Top 10 Bairros - Maiores Índices (Roubo, Furto, Arrombamento, Homicídio e Tent. de Homicídio)',
     margin + 3.5,
     cursorY + 5.4
   );
@@ -621,12 +640,12 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
     startY: margin + 12,
     margin: { left: margin, right: margin, bottom: 16 },
     head: [['Tipo', 'Protocolo / Data', 'Natureza', 'Bairro', 'Endereço', 'Batalhão']],
-    body: items.map(({ incident, crimeType, neighborhood }) => [
+    body: items.map(({ incident, crimeType, neighborhood, address }) => [
       PRIORITY_CRIME_META[crimeType].label,
       `${sanitizePdfText(incident.protocol)}\n${sanitizePdfText(incident.triggeredAt)}`,
       sanitizePdfText(incident.finalNature ?? 'Não classificada'),
       sanitizePdfText(neighborhood),
-      sanitizePdfText(incident.address),
+      sanitizePdfText(address ?? incident.address),
       sanitizePdfText(incident.battalion),
     ]),
     styles: {

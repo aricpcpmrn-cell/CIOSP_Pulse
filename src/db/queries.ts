@@ -156,12 +156,42 @@ async function hydrateReportDetail(report: typeof policeReports.$inferSelect) {
       report.totalCalls !== incidents.length ||
       report.totalOccurrences !== incidents.length);
 
+  // Recompute bairro counts honoring Narrativa principal (Logradouro/Bairro) -> Lat/Lng precedence
+  const buildBairroStatsFromIncidents = () => {
+    const bairroCounts = new Map<string, number>();
+    for (const inc of incidents) {
+      const bairro = resolveIncidentNeighborhood(inc, allStatistics);
+      if (bairro) {
+        bairroCounts.set(bairro, (bairroCounts.get(bairro) ?? 0) + 1);
+      }
+    }
+    return Array.from(bairroCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([label, count]) => ({
+        dimension: 'bairro',
+        groupName: null as string | null,
+        label,
+        count,
+        secondaryCount: 0,
+      }));
+  };
+
   if (!needsRecompute) {
+    const nonBairroStats = allStatistics.filter((s) => s.dimension !== 'bairro');
+    const recomputedBairros = buildBairroStatsFromIncidents().map((s, idx) => ({
+      id: -(idx + 10000),
+      reportId: report.id,
+      dimension: s.dimension,
+      groupName: s.groupName,
+      label: s.label,
+      count: s.count,
+      secondaryCount: s.secondaryCount,
+    }));
     return {
       report,
       incidents,
       vehicles: allVehicles,
-      statistics: allStatistics,
+      statistics: [...nonBairroStats, ...recomputedBairros],
     };
   }
 
@@ -170,17 +200,22 @@ async function hydrateReportDetail(report: typeof policeReports.$inferSelect) {
     finalizedProtocols.has(v.incidentProtocol)
   );
   const metrics = computeFinalizedSummaryMetrics(incidents);
-  const rebuiltStats = buildFinalizedStatistics(incidents, allStatistics).map(
-    (s, idx) => ({
-      id: -(idx + 1),
-      reportId: report.id,
-      dimension: s.dimension,
-      groupName: s.groupName,
-      label: s.label,
-      count: s.count,
-      secondaryCount: s.secondaryCount,
-    })
-  );
+  const preservedStatsWithBairros = [
+    ...allStatistics.filter((s) => s.dimension !== 'bairro'),
+    ...buildBairroStatsFromIncidents(),
+  ];
+  const rebuiltStats = buildFinalizedStatistics(
+    incidents,
+    preservedStatsWithBairros
+  ).map((s, idx) => ({
+    id: -(idx + 1),
+    reportId: report.id,
+    dimension: s.dimension,
+    groupName: s.groupName,
+    label: s.label,
+    count: s.count,
+    secondaryCount: s.secondaryCount,
+  }));
 
   return {
     report: {

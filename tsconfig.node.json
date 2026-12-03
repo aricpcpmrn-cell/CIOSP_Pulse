@@ -22,6 +22,7 @@
     "src/lib/crimeReportUtils.ts",
     "src/lib/dateFilter.ts",
     "src/lib/incidentFilter.ts",
+    "src/lib/narrativeGeocoder.ts",
     "src/lib/pdfjs-worker.d.ts",
     "src/lib/spreadsheetParser.ts",
     "src/lib/openrouter.ts",
