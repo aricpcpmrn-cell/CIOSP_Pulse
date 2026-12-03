@@ -3,7 +3,7 @@ import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 import {
   buildFinalizedStatistics,
   computeFinalizedSummaryMetrics,
-  isFinalizedIncidentStatus,
+  isCountableIncident,
 } from './incidentFilter.ts';
 
 // Pre-register the legacy worker handler on globalThis so pdfjs-dist runs its
@@ -132,13 +132,12 @@ function normalizeBattalion(raw: string | null): string | null {
 }
 
 function classifySeverity(
-  initialNature: string,
   finalGroup: string | null,
   finalNature: string | null,
   narrative: string | null,
   fieldReport: string | null
 ): 'critica' | 'alta' | 'media' | 'baixa' {
-  const combined = `${initialNature} ${finalGroup || ''} ${finalNature || ''} ${narrative || ''} ${fieldReport || ''}`.toLowerCase();
+  const combined = `${finalGroup || ''} ${finalNature || ''} ${narrative || ''} ${fieldReport || ''}`.toLowerCase();
 
   if (
     /homic[ií]dio|cad[aá]ver|[oó]bito|chacina|disparo de arma|porte ilegal de arma|arma de fogo|suic[ií]dio|inc[eê]ndio|tr[aá]fico de drogas|alerta c[oó]rtex|roubo de ve[ií]culo|roubo a ve[ií]culo|mandado de pris[aã]o|foragid/.test(
@@ -823,12 +822,21 @@ function parseIncidentBlock(
       ? finalizationDescriptionRaw
       : null;
 
-  // Extract final nature
-  const natFinalMatch = subText.match(
-    /1\.\s*Grupo\s*\/\s*Natureza:\s*([^/\n]+)\s*\/\s*([^\n]+)/i
-  );
-  const finalGroup = natFinalMatch ? normalizeWhitespace(natFinalMatch[1]) : null;
-  const finalNature = natFinalMatch ? normalizeWhitespace(natFinalMatch[2]) : null;
+  // Extract all entries under "Naturezas Finais:" (e.g., "1. Grupo / Natureza: ...", "2. Grupo / Natureza: ...")
+  const natFinalSectionMatch = subText.match(/Naturezas Finais:\s*([\s\S]+)$/i);
+  const natFinalSearchText = natFinalSectionMatch ? natFinalSectionMatch[1] : subText;
+  const natFinalRegex = /\d+\.\s*Grupo\s*\/\s*Natureza:\s*([^/\n]+)\s*\/\s*([^\n]+)/gi;
+  const finalGroups: string[] = [];
+  const finalNatures: string[] = [];
+  let natMatch: RegExpExecArray | null;
+  while ((natMatch = natFinalRegex.exec(natFinalSearchText)) !== null) {
+    const grp = normalizeWhitespace(natMatch[1]);
+    const nat = normalizeWhitespace(natMatch[2]);
+    if (grp && !finalGroups.includes(grp)) finalGroups.push(grp);
+    if (nat && !finalNatures.includes(nat)) finalNatures.push(nat);
+  }
+  const finalGroup = finalGroups.length > 0 ? finalGroups.join(' · ') : null;
+  const finalNature = finalNatures.length > 0 ? finalNatures.join(' / ') : null;
 
   const wasDispatched =
     dispatchedUnits.length > 0 ||
@@ -846,7 +854,6 @@ function parseIncidentBlock(
   const dispatchDelayMinutes = diffMinutes(triggeredAt, occurrenceAt);
 
   const severity = classifySeverity(
-    initialNature,
     finalGroup,
     finalNature,
     narrative,
@@ -984,10 +991,8 @@ export async function parseCiospPdf(
     vehicles.push(...parsed.vehicles);
   }
 
-  // Keep strictly occurrences with Situação: Finalizado
-  const finalizedIncidents = incidents.filter((inc) =>
-    isFinalizedIncidentStatus(inc.status)
-  );
+  // Keep strictly occurrences with Situação: Finalizado AND recorded Naturezas Finais
+  const finalizedIncidents = incidents.filter((inc) => isCountableIncident(inc));
   const finalizedProtocols = new Set(finalizedIncidents.map((inc) => inc.protocol));
 
   // Deduplicate vehicles by plate + protocol and keep only those linked to finalized occurrences
@@ -1019,9 +1024,13 @@ export async function parseCiospPdf(
     ? `Relatório CIOSP · ${periodStart.split(' ')[0]}${periodEnd ? ` a ${periodEnd.split(' ')[0]}` : ''}`
     : `Relatório CIOSP · ${fileName.replace(/\.pdf$/i, '')}`;
 
-  const filtersWithStatus = rawFilters.includes('Situação: Finalizado')
-    ? rawFilters
-    : [...rawFilters, 'Situação: Finalizado'];
+  const filtersWithStatus = [...rawFilters];
+  if (!filtersWithStatus.includes('Situação: Finalizado')) {
+    filtersWithStatus.push('Situação: Finalizado');
+  }
+  if (!filtersWithStatus.includes('Classificação: Naturezas Finais')) {
+    filtersWithStatus.push('Classificação: Naturezas Finais');
+  }
 
   return {
     title,

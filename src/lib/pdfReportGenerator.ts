@@ -624,7 +624,7 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
     body: items.map(({ incident, crimeType, neighborhood }) => [
       PRIORITY_CRIME_META[crimeType].label,
       `${sanitizePdfText(incident.protocol)}\n${sanitizePdfText(incident.triggeredAt)}`,
-      sanitizePdfText(incident.finalNature || incident.initialNature),
+      sanitizePdfText(incident.finalNature ?? 'Não classificada'),
       sanitizePdfText(neighborhood),
       sanitizePdfText(incident.address),
       sanitizePdfText(incident.battalion),

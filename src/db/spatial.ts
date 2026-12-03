@@ -107,6 +107,8 @@ export async function queryIncidentsWithinRadius(params: {
         FROM public.report_incidents ri
         WHERE ri.report_id = ${reportId}
           AND LOWER(TRIM(COALESCE(ri.status, ''))) IN ('finalizado', 'finalizada')
+          AND TRIM(COALESCE(ri.final_nature, '')) <> ''
+          AND LOWER(TRIM(COALESCE(ri.final_nature, ''))) NOT IN ('nao informado', 'não informado', 'nao informada', 'não informada', 'n/a', '-')
           AND ri.latitude IS NOT NULL
           AND ri.longitude IS NOT NULL
           AND ST_DWithin(

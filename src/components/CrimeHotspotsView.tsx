@@ -162,7 +162,9 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
   const topNatureOptions = useMemo(() => {
     const counts: Record<string, number> = {};
     geoIncidents.forEach((i) => {
-      counts[i.initialNature] = (counts[i.initialNature] ?? 0) + 1;
+      const nat = (i.finalNature || '').trim();
+      if (!nat) return;
+      counts[nat] = (counts[nat] ?? 0) + 1;
     });
     return Object.entries(counts)
       .sort((a, b) => b[1] - a[1])
@@ -174,7 +176,7 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
     return geoIncidents.filter((inc) => {
       if (battalionFilter !== 'todos' && (inc.battalion ?? '') !== battalionFilter) return false;
       if (severityFilter !== 'todas' && inc.severity !== severityFilter) return false;
-      if (natureFilter !== 'todas' && inc.initialNature !== natureFilter) return false;
+      if (natureFilter !== 'todas' && (inc.finalNature || '').trim() !== natureFilter) return false;
       if (timeSlotFilter !== 'todos') {
         const slot = getTimeSlot(inc.triggerHour);
         if (slot !== timeSlotFilter) return false;
@@ -214,9 +216,9 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
         color: SEVERITY_HEX[inc.severity],
         size: inc.severity === 'critica' ? 16 : inc.severity === 'alta' ? 14 : 12,
         isCritical: inc.severity === 'critica' || inc.severity === 'alta',
-        title: `${inc.initialNature} (${inc.protocol})`,
+        title: `${inc.finalNature ?? 'Não classificada'} (${inc.protocol})`,
         popupSubtitle: inc.protocol,
-        popupTitle: inc.initialNature,
+        popupTitle: inc.finalNature ?? 'Não classificada',
         popupMeta: `${inc.battalion ?? 'CIOSP'} · Gravidade ${SEVERITY_LABEL[inc.severity]}${
           inc.isFlagrante ? ' · Flagrante' : ''
         }`,
@@ -267,7 +269,8 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
       b.sumLng += lng;
       if (inc.severity === 'critica' || inc.severity === 'alta') b.criticalCount += 1;
       b.riskScore += SEVERITY_WEIGHT[inc.severity];
-      b.natureCounts[inc.initialNature] = (b.natureCounts[inc.initialNature] ?? 0) + 1;
+      const finalNat = (inc.finalNature || 'Não classificada').trim();
+      b.natureCounts[finalNat] = (b.natureCounts[finalNat] ?? 0) + 1;
       const bat = inc.battalion ?? 'CIOSP';
       b.battalionCounts[bat] = (b.battalionCounts[bat] ?? 0) + 1;
       const area = extractNeighborhoodLabel(inc.address);
@@ -348,10 +351,12 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
   const filteredNatureBreakdown = useMemo(() => {
     const counts: Record<string, { count: number; critical: number }> = {};
     filteredIncidents.forEach((inc) => {
-      if (!counts[inc.initialNature]) counts[inc.initialNature] = { count: 0, critical: 0 };
-      counts[inc.initialNature].count += 1;
+      const nat = (inc.finalNature || '').trim();
+      if (!nat) return;
+      if (!counts[nat]) counts[nat] = { count: 0, critical: 0 };
+      counts[nat].count += 1;
       if (inc.severity === 'critica' || inc.severity === 'alta') {
-        counts[inc.initialNature].critical += 1;
+        counts[nat].critical += 1;
       }
     });
     return Object.entries(counts)
@@ -912,7 +917,7 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
                           >
                             <div className="min-w-0">
                               <p className="text-xs font-medium text-[#0F172A] truncate">
-                                {item.initialNature}
+                                {item.finalNature ?? 'Não classificada'}
                               </p>
                               <p className="text-[11px] text-[#64748B] truncate">
                                 {item.address ?? item.protocol}

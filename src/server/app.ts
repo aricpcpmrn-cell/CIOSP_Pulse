@@ -247,7 +247,7 @@ function buildAnalysisInputFromParsed(
   parsed: Awaited<ReturnType<typeof parseCiospPdf>>
 ): AnalysisInput {
   const topNatures = parsed.statistics
-    .filter((s) => s.dimension === 'natureza_inicial')
+    .filter((s) => s.dimension === 'natureza_final')
     .sort((a, b) => b.count - a.count)
     .map((s) => ({ label: s.label, count: s.count }));
 
@@ -1441,7 +1441,7 @@ export function createApiApp() {
           totalFlagrantes: report.totalFlagrantes,
           avgResponseMinutes: report.avgResponseMinutes,
           topNatures: statistics
-            .filter((s) => s.dimension === 'natureza_inicial')
+            .filter((s) => s.dimension === 'natureza_final')
             .sort((a, b) => b.count - a.count)
             .map((s) => ({ label: s.label, count: s.count })),
           topNeighborhoods: statistics

@@ -5,7 +5,10 @@ import {
   ParsedStatistic,
   ParsedVehicle,
 } from './ciospParser.ts';
-import { isFinalizedIncidentStatus } from './incidentFilter.ts';
+import {
+  hasFinalNature,
+  isFinalizedIncidentStatus,
+} from './incidentFilter.ts';
 
 function normalizeKey(raw: string): string {
   return raw
@@ -354,8 +357,25 @@ export async function parseCiospSpreadsheet(
       ? String(protocolRaw).trim()
       : `PLAN-${String(index + 1).padStart(4, '0')}`;
 
-    const initialNatureRaw = pickColumn(row, [
-      'natureza_inicial',
+    const hasExplicitFinalNatureColumn = Object.keys(row).some((k) => {
+      const nk = normalizeKey(k);
+      return (
+        nk === 'natureza_final' ||
+        nk === 'naturezas_finais' ||
+        nk === 'subnatureza' ||
+        nk === 'enquadramento' ||
+        nk.includes('natureza_final') ||
+        nk.includes('naturezas_finais')
+      );
+    });
+
+    const finalNatureRaw = pickColumn(row, [
+      'natureza_final',
+      'naturezas_finais',
+      'subnatureza',
+      'enquadramento',
+    ]);
+    const genericNatureRaw = pickColumn(row, [
       'natureza',
       'tipo',
       'tipo_crime',
@@ -365,12 +385,23 @@ export async function parseCiospSpreadsheet(
       'classificacao',
       'ocorrencia_tipo',
     ]);
+    const initialNatureRaw = pickColumn(row, ['natureza_inicial']) ?? genericNatureRaw;
+
+    const resolvedFinalNatureRaw = hasExplicitFinalNatureColumn
+      ? finalNatureRaw
+      : finalNatureRaw ?? genericNatureRaw;
+
+    const finalNature = resolvedFinalNatureRaw
+      ? String(resolvedFinalNatureRaw).trim().toUpperCase()
+      : null;
+
+    if (!hasFinalNature(finalNature)) {
+      return;
+    }
+
     const initialNature = initialNatureRaw
       ? String(initialNatureRaw).trim().toUpperCase()
-      : 'OCORRÊNCIA POLICIAL';
-
-    const finalNatureRaw = pickColumn(row, ['natureza_final', 'subnatureza', 'enquadramento']);
-    const finalNature = finalNatureRaw ? String(finalNatureRaw).trim().toUpperCase() : null;
+      : finalNature!;
 
     const neighborhoodRaw = pickColumn(row, [
       'bairro',
@@ -471,7 +502,7 @@ export async function parseCiospSpreadsheet(
       normalizedSev === 'media' ||
       normalizedSev === 'baixa'
         ? normalizedSev
-        : inferSeverity(finalNature || initialNature, isFlagrante);
+        : inferSeverity(finalNature!, isFlagrante);
 
     const narrativeRaw = pickColumn(row, [
       'relato',
@@ -493,7 +524,7 @@ export async function parseCiospSpreadsheet(
           plate,
           brandModel: modelRaw ? String(modelRaw).trim() : null,
           color: colorRaw ? String(colorRaw).trim() : null,
-          involvement: initialNature,
+          involvement: finalNature,
         });
       }
     }
@@ -535,7 +566,6 @@ export async function parseCiospSpreadsheet(
     else totalWithoutDispatch += 1;
     if (isFlagrante) totalFlagrantes += 1;
 
-    natureCounts[initialNature] = (natureCounts[initialNature] ?? 0) + 1;
     if (finalNature) {
       finalNatureCounts[finalNature] = (finalNatureCounts[finalNature] ?? 0) + 1;
     }
@@ -555,13 +585,6 @@ export async function parseCiospSpreadsheet(
   });
 
   const statistics: ParsedStatistic[] = [
-    ...Object.entries(natureCounts).map(([label, count]) => ({
-      dimension: 'natureza_inicial',
-      groupName: null,
-      label,
-      count,
-      secondaryCount: 0,
-    })),
     ...Object.entries(finalNatureCounts).map(([label, count]) => ({
       dimension: 'natureza_final',
       groupName: null,

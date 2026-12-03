@@ -68,11 +68,12 @@ export function CrimeAnalyticsCharts({
     }
   };
 
-  // Top 8 Naturezas (Tipologia Criminal)
+  // Top 8 Naturezas Finais (Tipologia Criminal Confirmada)
   const natureRanking = useMemo(() => {
     const counts: Record<string, number> = {};
     incidents.forEach((inc) => {
-      const label = (inc.initialNature || 'NÃO INFORMADA').trim();
+      const label = (inc.finalNature || '').trim();
+      if (!label) return;
       counts[label] = (counts[label] ?? 0) + 1;
     });
 
@@ -88,10 +89,10 @@ export function CrimeAnalyticsCharts({
       }));
   }, [incidents]);
 
-  // Cross-filtered incidents based on activeNature
+  // Cross-filtered incidents based on activeNature (Naturezas Finais)
   const filteredIncidents = useMemo(() => {
     if (activeNature === 'todas') return incidents;
-    return incidents.filter((inc) => (inc.initialNature || '').trim() === activeNature);
+    return incidents.filter((inc) => (inc.finalNature || '').trim() === activeNature);
   }, [incidents, activeNature]);
 
   // Motivos de Finalização dos Chamados (Top 5 específicos + OUTROS consolidado)

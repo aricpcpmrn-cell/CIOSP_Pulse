@@ -12,7 +12,7 @@ import {
 import {
   buildFinalizedStatistics,
   computeFinalizedSummaryMetrics,
-  isFinalizedIncidentStatus,
+  isCountableIncident,
 } from '../lib/incidentFilter.ts';
 
 export interface CreateReportPayload {
@@ -51,14 +51,20 @@ async function applyFinalizedSummaryCounts(
   if (reports.length === 0) return reports;
 
   const reportIds = reports.map((r) => r.id);
+  const countableCondition = sql`(
+    lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada')
+    and trim(coalesce(${reportIncidents.finalNature}, '')) <> ''
+    and lower(trim(coalesce(${reportIncidents.finalNature}, ''))) not in ('nao informado', 'não informado', 'nao informada', 'não informada', 'n/a', '-')
+  )`;
+
   const aggRows = await db
     .select({
       reportId: reportIncidents.reportId,
       totalRows: sql<number>`count(*)::int`,
-      finalizedCount: sql<number>`count(*) filter (where lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada'))::int`,
-      withDispatch: sql<number>`count(*) filter (where lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada') and ${reportIncidents.wasDispatched} = true)::int`,
-      withoutDispatch: sql<number>`count(*) filter (where lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada') and ${reportIncidents.wasDispatched} = false)::int`,
-      flagrantes: sql<number>`count(*) filter (where lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada') and ${reportIncidents.isFlagrante} = true)::int`,
+      finalizedCount: sql<number>`count(*) filter (where ${countableCondition})::int`,
+      withDispatch: sql<number>`count(*) filter (where ${countableCondition} and ${reportIncidents.wasDispatched} = true)::int`,
+      withoutDispatch: sql<number>`count(*) filter (where ${countableCondition} and ${reportIncidents.wasDispatched} = false)::int`,
+      flagrantes: sql<number>`count(*) filter (where ${countableCondition} and ${reportIncidents.isFlagrante} = true)::int`,
     })
     .from(reportIncidents)
     .where(inArray(reportIncidents.reportId, reportIds))
@@ -131,12 +137,14 @@ async function hydrateReportDetail(report: typeof policeReports.$inferSelect) {
       .where(eq(reportStatistics.reportId, report.id)),
   ]);
 
-  const incidents = allIncidents.filter((inc) =>
-    isFinalizedIncidentStatus(inc.status)
+  const incidents = allIncidents.filter((inc) => isCountableIncident(inc));
+  const hasLegacyInitialStats = allStatistics.some(
+    (s) => s.dimension === 'natureza_inicial'
   );
   const needsRecompute =
     allIncidents.length > 0 &&
     (incidents.length !== allIncidents.length ||
+      hasLegacyInitialStats ||
       report.totalCalls !== incidents.length ||
       report.totalOccurrences !== incidents.length);
 

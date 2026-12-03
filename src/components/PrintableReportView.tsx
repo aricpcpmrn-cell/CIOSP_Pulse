@@ -161,9 +161,9 @@ export function PrintableReportView({
           size: item.crimeType === 'homicidio' ? 24 : 20,
           glyph: meta.glyph,
           isCritical: item.crimeType === 'homicidio' || item.crimeType === 'roubo',
-          title: `${meta.label}: ${item.incident.initialNature} (${item.neighborhood})`,
+          title: `${meta.label}: ${item.incident.finalNature ?? 'Não classificada'} (${item.neighborhood})`,
           popupSubtitle: `${meta.label.toUpperCase()} · ${item.neighborhood}`,
-          popupTitle: item.incident.finalNature || item.incident.initialNature,
+          popupTitle: item.incident.finalNature ?? 'Não classificada',
           popupMeta: item.incident.protocol,
           popupAddress: item.incident.address ?? 'Endereço não informado',
           popupFooter: `${item.incident.triggeredAt ?? '-'} · ${item.incident.battalion ?? 'CIOSP'}`,
@@ -896,7 +896,7 @@ export function PrintableReportView({
                           </div>
                         </td>
                         <td className="py-2.5 px-2 text-[#0F172A] max-w-[190px]">
-                          {incident.finalNature || incident.initialNature}
+                          {incident.finalNature ?? 'Não classificada'}
                         </td>
                         <td className="py-2.5 px-2 font-medium text-[#0F172A] whitespace-nowrap">
                           {neighborhood}

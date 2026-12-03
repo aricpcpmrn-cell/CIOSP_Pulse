@@ -61,8 +61,8 @@ export function IncidentsView({
       if (!q) return true;
       return (
         inc.protocol.toLowerCase().includes(q) ||
-        inc.initialNature.toLowerCase().includes(q) ||
         (inc.finalNature ?? '').toLowerCase().includes(q) ||
+        (inc.finalGroup ?? '').toLowerCase().includes(q) ||
         (inc.address ?? '').toLowerCase().includes(q) ||
         (inc.battalion ?? '').toLowerCase().includes(q) ||
         (inc.narrative ?? '').toLowerCase().includes(q)
@@ -205,12 +205,10 @@ export function IncidentsView({
                       </td>
                       <td className="py-3.5 px-3 max-w-xs">
                         <p className="text-sm font-medium text-[#0F172A] truncate">
-                          {inc.initialNature}
+                          {inc.finalNature ?? 'Não classificada'}
                         </p>
                         <p className="text-xs text-[#64748B] truncate mt-0.5">
-                          {inc.finalNature
-                            ? `Final: ${inc.finalNature}`
-                            : inc.finalizationReason ?? inc.status ?? '—'}
+                          {inc.finalGroup ?? inc.finalizationReason ?? inc.status ?? '—'}
                         </p>
                       </td>
                       <td className="py-3.5 px-3 max-w-[240px]">
@@ -267,7 +265,7 @@ export function IncidentsView({
                   Chamado #{activeIncident.sequenceNumber} · {activeIncident.protocol}
                 </p>
                 <h3 className="font-display text-lg font-semibold text-[#0F172A] mt-1">
-                  {activeIncident.initialNature}
+                  {activeIncident.finalNature ?? 'Não classificada'}
                 </h3>
                 <p className="text-xs text-[#64748B] mt-1">
                   {activeIncident.battalion ?? 'Sem batalhão'} ·{' '}

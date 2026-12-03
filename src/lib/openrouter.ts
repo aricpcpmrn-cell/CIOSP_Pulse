@@ -57,7 +57,7 @@ function buildDeterministicAnalysis(input: AnalysisInput, reasonSuffix?: string)
     (a, b) => b.withoutDispatch - a.withoutDispatch
   )[0];
 
-  const aiSummary = `No plantão analisado (${input.periodStart || 'período do relatório'} até ${input.periodEnd || 'encerramento'}), o ${input.ccoName || 'CIOSP'} contabilizou ${input.totalCalls} chamados e ${input.totalOccurrences} ocorrências operacionais, com taxa de atendimento com empenho de viatura de ${dispatchRate}% (${input.totalWithDispatch} atendidas vs. ${input.totalWithoutDispatch} encerradas sem despacho). ${topNature ? `A natureza inicial predominante foi ${topNature.label} (${topNature.count} chamados)${secondNature ? `, seguida por ${secondNature.label} (${secondNature.count})` : ''}.` : ''} ${topBairro ? `Geograficamente, o bairro ${topBairro.label} liderou a demanda com ${topBairro.count} acionamentos.` : ''} Foram registrados ${input.totalFlagrantes} procedimentos com prisão/flagrante e ${input.vehiclesCount} veículos catalogados em boletins.`;
+  const aiSummary = `No plantão analisado (${input.periodStart || 'período do relatório'} até ${input.periodEnd || 'encerramento'}), o ${input.ccoName || 'CIOSP'} contabilizou ${input.totalOccurrences} ocorrências finalizadas com natureza final confirmada, com taxa de atendimento com empenho de viatura de ${dispatchRate}% (${input.totalWithDispatch} atendidas vs. ${input.totalWithoutDispatch} encerradas sem despacho). ${topNature ? `A natureza final predominante foi ${topNature.label} (${topNature.count} ocorrências)${secondNature ? `, seguida por ${secondNature.label} (${secondNature.count})` : ''}.` : ''} ${topBairro ? `Geograficamente, o bairro ${topBairro.label} liderou a demanda com ${topBairro.count} acionamentos.` : ''} Foram registrados ${input.totalFlagrantes} procedimentos com prisão/flagrante e ${input.vehiclesCount} veículos catalogados em boletins.`;
 
   const aiKeyInsights: string[] = [
     `Eficiência de despacho em ${dispatchRate}%: ${input.totalWithoutDispatch} ocorrências (${undispatchRate}%) ficaram sem empenho, principalmente por indisponibilidade de viaturas em horários de pico.`,
@@ -80,7 +80,7 @@ function buildDeterministicAnalysis(input: AnalysisInput, reasonSuffix?: string)
     .slice(0, 5)
     .map((inc) => ({
       protocol: inc.protocol,
-      title: `${inc.finalNature || inc.initialNature}`,
+      title: `${inc.finalNature || 'Ocorrência Finalizada'}`,
       battalion: inc.battalion || 'CIOSP',
       impact: (inc.fieldReport || inc.narrative || 'Ocorrência crítica registrada no relatório.').slice(
         0,
@@ -226,12 +226,11 @@ Responda APENAS com um objeto JSON válido (sem blocos markdown extras e sem tex
       tempoMedioDespachoMin: input.avgResponseMinutes,
       veiculosCatalogados: input.vehiclesCount,
     },
-    topNaturezasIniciais: input.topNatures.slice(0, 12),
+    topNaturezasFinais: input.topNatures.slice(0, 12),
     topBairros: input.topNeighborhoods.slice(0, 12),
     empenhosPorBatalhao: input.battalionDispatch,
     ocorrenciasCriticasAmostra: input.criticalIncidents.slice(0, 18).map((c) => ({
       protocolo: c.protocol,
-      naturezaInicial: c.initialNature,
       naturezaFinal: c.finalNature,
       batalhao: c.battalion,
       hora: c.triggeredAt,

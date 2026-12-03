@@ -267,7 +267,7 @@ export function DashboardView({
             {report.totalOccurrences}
           </p>
           <p className="mt-1.5 text-xs text-[#64748B] tabular-nums">
-            Somente Situação: Finalizado ({incidents.length} registros)
+            Situação: Finalizado · Naturezas Finais ({incidents.length} registros)
           </p>
         </div>
 
@@ -573,7 +573,9 @@ export function DashboardView({
                         return (
                           <div className="bg-white border border-[#CBD5E1] rounded-lg px-3 py-2 text-xs shadow-sm max-w-[230px]">
                             <p className="font-mono font-semibold text-[#0F172A]">{inc.protocol}</p>
-                            <p className="text-[#334155] mt-0.5">{inc.initialNature}</p>
+                            <p className="text-[#334155] mt-0.5">
+                              {inc.finalNature ?? 'Não classificada'}
+                            </p>
                             <p className="text-[#64748B] mt-0.5 truncate">
                               {inc.battalion ?? 'Sem RA'} · {inc.address ?? 'Sem endereço'}
                             </p>

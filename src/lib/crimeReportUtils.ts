@@ -87,15 +87,15 @@ function matchCrimeText(text: string): PriorityCrimeType | null {
 /**
  * Classifies an incident strictly into one of the 4 priority crime types:
  * ROUBO, FURTO, ARROMBAMENTO, or HOMICÍDIO.
- * Evaluates finalNature first (confirmed at scene), then initialNature.
+ * Evaluates EXCLUSIVELY Naturezas Finais (finalNature / finalGroup), never initialNature.
  */
 export function classifyPriorityCrime(incident: ReportIncident): PriorityCrimeType | null {
   const fin = normalizeText(incident.finalNature);
   const finMatch = matchCrimeText(fin);
   if (finMatch) return finMatch;
 
-  const init = normalizeText(incident.initialNature);
-  return matchCrimeText(init);
+  const grp = normalizeText(incident.finalGroup);
+  return matchCrimeText(grp);
 }
 
 // Official 36 Natal-RN neighborhood centroids (SEMURB / IBGE approximate WGS84 centers)

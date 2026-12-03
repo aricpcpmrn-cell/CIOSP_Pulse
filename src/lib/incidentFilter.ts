@@ -1,5 +1,5 @@
 export interface IncidentMetricsInput {
-  initialNature: string;
+  initialNature?: string;
   finalNature: string | null;
   finalGroup?: string | null;
   battalion: string | null;
@@ -19,14 +19,18 @@ export interface StatisticItem {
   secondaryCount: number;
 }
 
-export function normalizeIncidentStatus(status: string | null | undefined): string {
-  if (!status) return '';
-  return status
+export function normalizeIncidentText(value: string | null | undefined): string {
+  if (!value) return '';
+  return value
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
+}
+
+export function normalizeIncidentStatus(status: string | null | undefined): string {
+  return normalizeIncidentText(status);
 }
 
 /**
@@ -36,6 +40,41 @@ export function normalizeIncidentStatus(status: string | null | undefined): stri
 export function isFinalizedIncidentStatus(status: string | null | undefined): boolean {
   const normalized = normalizeIncidentStatus(status);
   return normalized === 'finalizado' || normalized === 'finalizada';
+}
+
+/**
+ * Returns true strictly when the occurrence has a valid classification recorded under "Naturezas Finais".
+ */
+export function hasFinalNature(finalNature: string | null | undefined): boolean {
+  const normalized = normalizeIncidentText(finalNature);
+  if (!normalized) return false;
+  return (
+    normalized !== 'nao informado' &&
+    normalized !== 'nao informada' &&
+    normalized !== 'n/a' &&
+    normalized !== '-'
+  );
+}
+
+/**
+ * An occurrence is countable in CIOSP Pulse ONLY when:
+ * 1. Situação is strictly "Finalizado" (or "Finalizada"), AND
+ * 2. It has a recorded classification in "Naturezas Finais".
+ */
+export function isCountableIncident(incident: {
+  status?: string | null;
+  finalNature?: string | null;
+}): boolean {
+  return (
+    isFinalizedIncidentStatus(incident.status) &&
+    hasFinalNature(incident.finalNature)
+  );
+}
+
+export function getPrimaryFinalNature(incident: {
+  finalNature?: string | null;
+}): string {
+  return incident.finalNature?.trim() || 'Não classificada';
 }
 
 export function computeFinalizedSummaryMetrics(incidents: IncidentMetricsInput[]) {
@@ -84,7 +123,6 @@ export function buildFinalizedStatistics(
 ): StatisticItem[] {
   const preserved = fallbackStatistics.filter((s) => !REBUILT_DIMENSIONS.has(s.dimension));
 
-  const natureInitialMap = new Map<string, number>();
   const natureFinalMap = new Map<string, { count: number; groupName: string | null }>();
   const battalionMap = new Map<string, { dispatched: number; undispatched: number }>();
   const reasonMap = new Map<string, number>();
@@ -92,17 +130,14 @@ export function buildFinalizedStatistics(
   const unitMap = new Map<string, { count: number; groupName: string | null }>();
 
   for (const inc of incidents) {
-    if (inc.initialNature) {
-      natureInitialMap.set(inc.initialNature, (natureInitialMap.get(inc.initialNature) ?? 0) + 1);
-    }
-
-    if (inc.finalNature) {
-      const prev = natureFinalMap.get(inc.finalNature) ?? {
+    if (hasFinalNature(inc.finalNature)) {
+      const label = inc.finalNature!.trim();
+      const prev = natureFinalMap.get(label) ?? {
         count: 0,
         groupName: inc.finalGroup ?? null,
       };
       prev.count += 1;
-      natureFinalMap.set(inc.finalNature, prev);
+      natureFinalMap.set(label, prev);
     }
 
     const battalion = inc.battalion || 'Outros';
@@ -131,16 +166,6 @@ export function buildFinalizedStatistics(
   }
 
   const rebuilt: StatisticItem[] = [...preserved];
-
-  natureInitialMap.forEach((count, label) => {
-    rebuilt.push({
-      dimension: 'natureza_inicial',
-      groupName: null,
-      label,
-      count,
-      secondaryCount: 0,
-    });
-  });
 
   natureFinalMap.forEach((val, label) => {
     rebuilt.push({
