@@ -604,7 +604,11 @@ export default function App() {
                 reports={reports}
                 aiConfig={aiConfig}
                 canEdit={permissions.canEdit}
-                canDelete={permissions.canDelete}
+                canDelete={
+                  permissions.canDelete &&
+                  (profile.perfilAcesso === 'ADMINISTRADOR' ||
+                    activeReportDetail?.report.userId === user.dbUserId)
+                }
                 onSelectReport={loadReportDetail}
                 onReanalyze={handleReanalyze}
                 onDeleteReport={handleDeleteReport}

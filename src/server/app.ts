@@ -49,12 +49,12 @@ import {
   createBatchTasksForUser,
   createFullReport,
   createTaskForUser,
-  deleteReportForUser,
+  deleteReportByScope,
   deleteTaskForUser,
-  getReportDetailForUser,
-  listReportsByUser,
+  getReportDetailById,
+  listAllReports,
   listTasksByUser,
-  updateReportAiAnalysis,
+  updateReportAiAnalysisById,
   updateTaskForUser,
 } from '../db/queries.ts';
 import { parseCiospPdf } from '../lib/ciospParser.ts';
@@ -1139,11 +1139,12 @@ export function createApiApp() {
   );
 
   // =========================================================================
-  // Reports Endpoints (isolated strictly by authenticated account user_id)
+  // Reports Endpoints (institutional read for active authorized accounts;
+  // import/export/reanalyze for ADMINISTRADOR & ANALISTA; delete scoped by role)
   // =========================================================================
-  app.get('/api/reports', requireAuth, async (req: AuthRequest, res) => {
+  app.get('/api/reports', requireAuth, async (_req: AuthRequest, res) => {
     try {
-      const reports = await listReportsByUser(req.dbUser!.id);
+      const reports = await listAllReports();
       res.json({ reports });
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Erro ao listar relatórios.';
@@ -1157,7 +1158,7 @@ export function createApiApp() {
       return res.status(400).json({ error: 'ID de relatório inválido.' });
     }
     try {
-      const detail = await getReportDetailForUser(id, req.dbUser!.id);
+      const detail = await getReportDetailById(id);
       if (!detail) {
         return res.status(404).json({ error: 'Relatório não encontrado.' });
       }
@@ -1179,7 +1180,6 @@ export function createApiApp() {
     }
     try {
       const result = await queryIncidentsWithinRadius({
-        userId: req.dbUser!.id,
         reportId: id,
         lat: parsed.data.lat,
         lng: parsed.data.lng,
@@ -1247,7 +1247,7 @@ export function createApiApp() {
       ipAddress: getClientIp(req),
     });
 
-    const detail = await getReportDetailForUser(created.id, req.dbUser!.id);
+    const detail = await getReportDetailById(created.id);
     return res.status(201).json(detail);
   }
 
@@ -1394,7 +1394,7 @@ export function createApiApp() {
           ipAddress: getClientIp(req),
         });
 
-        const detail = await getReportDetailForUser(created.id, req.dbUser!.id);
+        const detail = await getReportDetailById(created.id);
         res.status(201).json(detail);
       } catch (error: unknown) {
         console.error('Error importing sample PDF:', error);
@@ -1415,7 +1415,7 @@ export function createApiApp() {
         return res.status(400).json({ error: 'ID inválido.' });
       }
       try {
-        const detail = await getReportDetailForUser(id, req.dbUser!.id);
+        const detail = await getReportDetailById(id);
         if (!detail) {
           return res.status(404).json({ error: 'Relatório não encontrado.' });
         }
@@ -1479,7 +1479,7 @@ export function createApiApp() {
 
         const allowExternalAi = req.body?.allowExternalAi === true;
         const analysis = await analyzePoliceReportWithNemotron(input, { allowExternalAi });
-        const updated = await updateReportAiAnalysis(id, req.dbUser!.id, analysis);
+        const updated = await updateReportAiAnalysisById(id, analysis);
 
         await recordAuditLog({
           actorProfileId: req.profile!.id,
@@ -1514,7 +1514,7 @@ export function createApiApp() {
         return res.status(400).json({ error: 'Parâmetros de exportação inválidos.' });
       }
       try {
-        const detail = await getReportDetailForUser(id, req.dbUser!.id);
+        const detail = await getReportDetailById(id);
         if (!detail) {
           return res.status(404).json({ error: 'Relatório não encontrado.' });
         }
@@ -1553,9 +1553,17 @@ export function createApiApp() {
         return res.status(400).json({ error: 'ID inválido.' });
       }
       try {
-        const ok = await deleteReportForUser(id, req.dbUser!.id);
-        if (!ok) {
+        const deleteStatus = await deleteReportByScope(id, {
+          userId: req.dbUser!.id,
+          role: req.profile!.perfilAcesso,
+        });
+        if (deleteStatus === 'not_found') {
           return res.status(404).json({ error: 'Relatório não encontrado.' });
+        }
+        if (deleteStatus === 'forbidden') {
+          return res.status(403).json({
+            error: 'Apenas o administrador ou o analista responsável pela importação pode excluir este relatório.',
+          });
         }
 
         await recordAuditLog({

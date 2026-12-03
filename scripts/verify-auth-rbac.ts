@@ -315,47 +315,97 @@ async function run() {
     assert.equal(analistaSchema.status, 403);
     console.log('PASS [5/13] RBAC validado no backend: CONSULTA e ANALISTA bloqueados fora do escopo (403)');
 
-    // 6. Strict cross-account data isolation (even ADMINISTRADOR cannot read ANALISTA's private report)
+    // 6. Institutional report visibility across active roles + strict RBAC on export & deletion
+    const adminDbUserId = (adminMe.json.user as { id: number }).id;
     const analistaDbUserId = (analistaMe.json.user as { id: number }).id;
-    const [insertedReport] = await db
+    const [insertedAdminReport] = await db
+      .insert(policeReports)
+      .values({
+        userId: adminDbUserId,
+        fileName: 'relatorio_institucional_admin.pdf',
+        title: 'Relatório Institucional Admin',
+      })
+      .returning();
+    createdReportIds.push(insertedAdminReport.id);
+
+    const [insertedAnalistaReport] = await db
       .insert(policeReports)
       .values({
         userId: analistaDbUserId,
-        fileName: 'isolamento_teste.pdf',
-        title: 'Relatório Privado Analista',
+        fileName: 'relatorio_institucional_analista.pdf',
+        title: 'Relatório Institucional Analista',
       })
       .returning();
-    createdReportIds.push(insertedReport.id);
+    createdReportIds.push(insertedAnalistaReport.id);
 
-    const analistaReadOwn = await apiRequest(baseUrl, 'GET', `/api/reports/${insertedReport.id}`, {
-      token: 'tok-analista',
+    // Active CONSULTA and ANALISTA see reports imported by ADMINISTRADOR
+    const consultaList = await apiRequest(baseUrl, 'GET', '/api/reports', {
+      token: 'tok-consulta',
     });
-    assert.equal(analistaReadOwn.status, 200);
+    assert.equal(consultaList.status, 200);
+    const consultaIds = (consultaList.json.reports as Array<{ id: number }>).map((r) => r.id);
+    assert(consultaIds.includes(insertedAdminReport.id));
+    assert(consultaIds.includes(insertedAnalistaReport.id));
 
-    const analistaExportOwn = await apiRequest(
+    const consultaReadAdminReport = await apiRequest(
       baseUrl,
-      'POST',
-      `/api/reports/${insertedReport.id}/audit-export`,
-      { token: 'tok-analista', body: { format: 'pdf', fileName: 'isolamento_teste.pdf' } }
+      'GET',
+      `/api/reports/${insertedAdminReport.id}`,
+      { token: 'tok-consulta' }
     );
-    assert.equal(analistaExportOwn.status, 200);
+    assert.equal(consultaReadAdminReport.status, 200);
 
     const adminReadAnalistaReport = await apiRequest(
       baseUrl,
       'GET',
-      `/api/reports/${insertedReport.id}`,
+      `/api/reports/${insertedAnalistaReport.id}`,
       { token: 'tok-admin1' }
     );
-    assert.equal(adminReadAnalistaReport.status, 404);
+    assert.equal(adminReadAnalistaReport.status, 200);
 
-    const consultaReadAnalistaReport = await apiRequest(
+    // ANALISTA can export institutional reports, CONSULTA cannot (403)
+    const analistaExport = await apiRequest(
+      baseUrl,
+      'POST',
+      `/api/reports/${insertedAdminReport.id}/audit-export`,
+      { token: 'tok-analista', body: { format: 'pdf', fileName: 'relatorio_institucional_admin.pdf' } }
+    );
+    assert.equal(analistaExport.status, 200);
+
+    const consultaExportBlocked = await apiRequest(
+      baseUrl,
+      'POST',
+      `/api/reports/${insertedAdminReport.id}/audit-export`,
+      { token: 'tok-consulta', body: { format: 'pdf' } }
+    );
+    assert.equal(consultaExportBlocked.status, 403);
+
+    // ANALISTA cannot delete a report imported by another user (403), but can delete their own (200)
+    const analistaDeleteOthers = await apiRequest(
+      baseUrl,
+      'DELETE',
+      `/api/reports/${insertedAdminReport.id}`,
+      { token: 'tok-analista' }
+    );
+    assert.equal(analistaDeleteOthers.status, 403);
+
+    const analistaDeleteOwn = await apiRequest(
+      baseUrl,
+      'DELETE',
+      `/api/reports/${insertedAnalistaReport.id}`,
+      { token: 'tok-analista' }
+    );
+    assert.equal(analistaDeleteOwn.status, 200);
+
+    // Blocked account still cannot read shared institutional reports (403)
+    const blockedReadReport = await apiRequest(
       baseUrl,
       'GET',
-      `/api/reports/${insertedReport.id}`,
-      { token: 'tok-consulta' }
+      `/api/reports/${insertedAdminReport.id}`,
+      { token: 'tok-blocked' }
     );
-    assert.equal(consultaReadAnalistaReport.status, 404);
-    console.log('PASS [6/13] Isolamento estrito entre contas preservado (outra conta recebe 404)');
+    assert.equal(blockedReadReport.status, 403);
+    console.log('PASS [6/13] Relatórios visíveis a todos perfis ativos (ADMINISTRADOR/ANALISTA/CONSULTA) com RBAC estrito em exportação e exclusão');
 
     // 7. Privilege escalation & self role/status change blocked
     const selfDemote = await apiRequest(baseUrl, 'PATCH', `/api/admin/users/${TEST_IDS.admin1}`, {

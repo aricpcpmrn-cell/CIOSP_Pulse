@@ -40,6 +40,18 @@ export interface CreateReportPayload {
   statistics: Array<Omit<typeof reportStatistics.$inferInsert, 'id' | 'reportId'>>;
 }
 
+export async function listAllReports() {
+  try {
+    return await db
+      .select()
+      .from(policeReports)
+      .orderBy(desc(policeReports.createdAt));
+  } catch (error) {
+    console.error('Database error in listAllReports:', error);
+    throw new Error('Não foi possível carregar os relatórios.', { cause: error });
+  }
+}
+
 export async function listReportsByUser(userId: number) {
   try {
     return await db
@@ -53,6 +65,49 @@ export async function listReportsByUser(userId: number) {
   }
 }
 
+async function hydrateReportDetail(report: typeof policeReports.$inferSelect) {
+  const [incidents, vehicles, statistics] = await Promise.all([
+    db
+      .select()
+      .from(reportIncidents)
+      .where(eq(reportIncidents.reportId, report.id))
+      .orderBy(reportIncidents.sequenceNumber),
+    db
+      .select()
+      .from(reportVehicles)
+      .where(eq(reportVehicles.reportId, report.id)),
+    db
+      .select()
+      .from(reportStatistics)
+      .where(eq(reportStatistics.reportId, report.id)),
+  ]);
+
+  return {
+    report,
+    incidents,
+    vehicles,
+    statistics,
+  };
+}
+
+export async function getReportDetailById(reportId: number) {
+  try {
+    const [report] = await db
+      .select()
+      .from(policeReports)
+      .where(eq(policeReports.id, reportId))
+      .limit(1);
+
+    if (!report) return null;
+    return await hydrateReportDetail(report);
+  } catch (error) {
+    console.error('Database error in getReportDetailById:', error);
+    throw new Error('Não foi possível carregar os detalhes do relatório.', {
+      cause: error,
+    });
+  }
+}
+
 export async function getReportDetailForUser(reportId: number, userId: number) {
   try {
     const [report] = await db
@@ -62,29 +117,7 @@ export async function getReportDetailForUser(reportId: number, userId: number) {
       .limit(1);
 
     if (!report) return null;
-
-    const [incidents, vehicles, statistics] = await Promise.all([
-      db
-        .select()
-        .from(reportIncidents)
-        .where(eq(reportIncidents.reportId, reportId))
-        .orderBy(reportIncidents.sequenceNumber),
-      db
-        .select()
-        .from(reportVehicles)
-        .where(eq(reportVehicles.reportId, reportId)),
-      db
-        .select()
-        .from(reportStatistics)
-        .where(eq(reportStatistics.reportId, reportId)),
-    ]);
-
-    return {
-      report,
-      incidents,
-      vehicles,
-      statistics,
-    };
+    return await hydrateReportDetail(report);
   } catch (error) {
     console.error('Database error in getReportDetailForUser:', error);
     throw new Error('Não foi possível carregar os detalhes do relatório.', {
@@ -172,9 +205,8 @@ export async function createFullReport(payload: CreateReportPayload) {
   }
 }
 
-export async function updateReportAiAnalysis(
+export async function updateReportAiAnalysisById(
   reportId: number,
-  userId: number,
   data: {
     aiSummary: string;
     aiKeyInsights: string[];
@@ -194,28 +226,47 @@ export async function updateReportAiAnalysis(
         aiModelUsed: data.aiModelUsed,
         aiGeneratedAt: new Date(),
       })
-      .where(and(eq(policeReports.id, reportId), eq(policeReports.userId, userId)))
+      .where(eq(policeReports.id, reportId))
       .returning();
 
     return updated || null;
   } catch (error) {
-    console.error('Database error in updateReportAiAnalysis:', error);
+    console.error('Database error in updateReportAiAnalysisById:', error);
     throw new Error('Erro ao atualizar análise de IA do relatório.', {
       cause: error,
     });
   }
 }
 
-export async function deleteReportForUser(reportId: number, userId: number) {
+export async function deleteReportByScope(
+  reportId: number,
+  actor: { userId: number; role: 'ADMINISTRADOR' | 'ANALISTA' | 'CONSULTA' }
+): Promise<'deleted' | 'not_found' | 'forbidden'> {
   try {
+    const [existing] = await db
+      .select({ id: policeReports.id, userId: policeReports.userId })
+      .from(policeReports)
+      .where(eq(policeReports.id, reportId))
+      .limit(1);
+
+    if (!existing) {
+      return 'not_found';
+    }
+
+    if (actor.role !== 'ADMINISTRADOR') {
+      if (actor.role !== 'ANALISTA' || existing.userId !== actor.userId) {
+        return 'forbidden';
+      }
+    }
+
     const deleted = await db
       .delete(policeReports)
-      .where(and(eq(policeReports.id, reportId), eq(policeReports.userId, userId)))
+      .where(eq(policeReports.id, reportId))
       .returning({ id: policeReports.id });
 
-    return deleted.length > 0;
+    return deleted.length > 0 ? 'deleted' : 'not_found';
   } catch (error) {
-    console.error('Database error in deleteReportForUser:', error);
+    console.error('Database error in deleteReportByScope:', error);
     throw new Error('Erro ao excluir relatório.', { cause: error });
   }
 }

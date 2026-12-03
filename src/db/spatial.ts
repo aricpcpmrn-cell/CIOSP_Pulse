@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { db } from './index.ts';
-import { getReportDetailForUser } from './queries.ts';
+import { getReportDetailById } from './queries.ts';
 
 let cachedHasPostgis: boolean | null = null;
 
@@ -64,22 +64,21 @@ function haversineMeters(
  * Queries incidents within a geographic radius (in meters) around a point.
  * Uses native PostGIS ST_DWithin + ST_Distance on Supabase when PostGIS is enabled,
  * and falls back cleanly to exact spherical Haversine distance when PostGIS is unavailable.
- * Always enforces ownership via userId + reportId.
+ * Called exclusively behind requireAuth for active authorized CIOSP Pulse accounts.
  */
 export async function queryIncidentsWithinRadius(params: {
-  userId: number;
   reportId: number;
   lat: number;
   lng: number;
   radiusMeters: number;
 }): Promise<SpatialRadiusQueryResult | null> {
-  const { userId, reportId, lat, lng, radiusMeters } = params;
+  const { reportId, lat, lng, radiusMeters } = params;
   const hasPostgis = await isPostgisAvailable();
 
   if (hasPostgis) {
     try {
       const checkReport = await db.execute(
-        sql`SELECT id FROM public.police_reports WHERE id = ${reportId} AND user_id = ${userId} LIMIT 1`
+        sql`SELECT id FROM public.police_reports WHERE id = ${reportId} LIMIT 1`
       );
       if (!checkReport.rows || checkReport.rows.length === 0) {
         return null;
@@ -106,9 +105,7 @@ export async function queryIncidentsWithinRadius(params: {
             1
           )::double precision AS "distanceMeters"
         FROM public.report_incidents ri
-        INNER JOIN public.police_reports pr ON pr.id = ri.report_id
-        WHERE pr.user_id = ${userId}
-          AND ri.report_id = ${reportId}
+        WHERE ri.report_id = ${reportId}
           AND ri.latitude IS NOT NULL
           AND ri.longitude IS NOT NULL
           AND ST_DWithin(
@@ -145,7 +142,7 @@ export async function queryIncidentsWithinRadius(params: {
   }
 
   // Fallback for non-PostGIS PostgreSQL (e.g. preview Cloud SQL)
-  const detail = await getReportDetailForUser(reportId, userId);
+  const detail = await getReportDetailById(reportId);
   if (!detail) return null;
 
   const incidents: SpatialRadiusIncident[] = [];

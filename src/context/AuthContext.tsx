@@ -6,6 +6,7 @@ import { AiConfigInfo, UserPermissions, UserProfile } from '../types.ts';
 
 export interface AuthUser {
   uid: string;
+  dbUserId: number;
   email: string;
   cpf: string | null;
   displayName: string;
@@ -104,6 +105,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const me = await api.getMe(async () => accessToken);
       setUser({
         uid: me.profile.id,
+        dbUserId: me.user.id,
         email: me.profile.email,
         cpf: me.profile.cpf,
         displayName: me.profile.nomeCompleto,
