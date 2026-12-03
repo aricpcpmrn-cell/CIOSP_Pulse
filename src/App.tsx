@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   Database,
@@ -24,15 +24,48 @@ import {
 } from './types.ts';
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { FirstLoginPasswordScreen } from './components/FirstLoginPasswordScreen.tsx';
-import { UploadReportModal } from './components/UploadReportModal.tsx';
-import { DashboardView } from './components/DashboardView.tsx';
-import { CrimeHotspotsView } from './components/CrimeHotspotsView.tsx';
-import { PrintableReportView } from './components/PrintableReportView.tsx';
-import { IncidentsView } from './components/IncidentsView.tsx';
-import { DatabaseSchemaView } from './components/DatabaseSchemaView.tsx';
-import { UserManagementView } from './components/UserManagementView.tsx';
-import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { formatCpf, isInternalCpfEmail } from './lib/cpf.ts';
+
+const UploadReportModal = lazy(() =>
+  import('./components/UploadReportModal.tsx').then((m) => ({
+    default: m.UploadReportModal,
+  }))
+);
+const DashboardView = lazy(() =>
+  import('./components/DashboardView.tsx').then((m) => ({
+    default: m.DashboardView,
+  }))
+);
+const CrimeHotspotsView = lazy(() =>
+  import('./components/CrimeHotspotsView.tsx').then((m) => ({
+    default: m.CrimeHotspotsView,
+  }))
+);
+const PrintableReportView = lazy(() =>
+  import('./components/PrintableReportView.tsx').then((m) => ({
+    default: m.PrintableReportView,
+  }))
+);
+const IncidentsView = lazy(() =>
+  import('./components/IncidentsView.tsx').then((m) => ({
+    default: m.IncidentsView,
+  }))
+);
+const DatabaseSchemaView = lazy(() =>
+  import('./components/DatabaseSchemaView.tsx').then((m) => ({
+    default: m.DatabaseSchemaView,
+  }))
+);
+const UserManagementView = lazy(() =>
+  import('./components/UserManagementView.tsx').then((m) => ({
+    default: m.UserManagementView,
+  }))
+);
+const ChangePasswordModal = lazy(() =>
+  import('./components/ChangePasswordModal.tsx').then((m) => ({
+    default: m.ChangePasswordModal,
+  }))
+);
 
 type ActiveTab =
   | 'dashboard'
@@ -488,127 +521,142 @@ export default function App() {
 
         {/* Main Content Canvas */}
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 max-w-[1440px] w-full mx-auto">
-          {activeTab === 'usuarios' && permissions.canManageUsers ? (
-            <UserManagementView
-              currentProfile={profile}
-              getToken={getToken}
-              onToast={showToast}
-            />
-          ) : activeTab === 'banco' && permissions.canViewDatabase ? (
-            <DatabaseSchemaView getToken={getToken} />
-          ) : initialLoading ? (
-            <div className="py-24 flex items-center justify-center gap-2.5 text-sm text-[#475569]">
-              <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
-              Carregando relatórios salvos...
-            </div>
-          ) : !activeReportDetail || reportLoading ? (
-            reportLoading ? (
+          <Suspense
+            fallback={
               <div className="py-24 flex items-center justify-center gap-2.5 text-sm text-[#475569]">
                 <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
-                Carregando estatísticas do relatório...
+                Carregando módulo...
               </div>
-            ) : (
-              /* Clean First-Run Empty State */
-              <div className="bg-white border border-[#E2E8F0] rounded-xl p-10 sm:p-14 max-w-2xl mx-auto mt-8 text-center">
-                <div className="w-12 h-12 rounded-xl bg-[#EFF6FF] text-[#1D4ED8] flex items-center justify-center mx-auto mb-5">
-                  <Sparkles className="w-6 h-6" />
+            }
+          >
+            {activeTab === 'usuarios' && permissions.canManageUsers ? (
+              <UserManagementView
+                currentProfile={profile}
+                getToken={getToken}
+                onToast={showToast}
+              />
+            ) : activeTab === 'banco' && permissions.canViewDatabase ? (
+              <DatabaseSchemaView getToken={getToken} />
+            ) : initialLoading ? (
+              <div className="py-24 flex items-center justify-center gap-2.5 text-sm text-[#475569]">
+                <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
+                Carregando relatórios salvos...
+              </div>
+            ) : !activeReportDetail || reportLoading ? (
+              reportLoading ? (
+                <div className="py-24 flex items-center justify-center gap-2.5 text-sm text-[#475569]">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
+                  Carregando estatísticas do relatório...
                 </div>
-                <h2 className="font-display text-2xl font-semibold text-[#0F172A]">
-                  Nenhum relatório policial importado nesta conta
-                </h2>
-                <p className="mt-2.5 text-sm text-[#475569] leading-relaxed max-w-lg mx-auto">
-                  {permissions.canImport
-                    ? 'Envie um Relatório de Serviço em PDF, CSV ou Excel para extrair automaticamente ocorrências, coordenadas GPS, manchas criminais PostGIS e gráficos interativos.'
-                    : 'Seu perfil atual é CONSULTA (somente leitura) e ainda não possui relatórios vinculados à sua conta.'}
-                </p>
-
-                {permissions.canImport && (
-                  <div className="mt-7 flex flex-col sm:flex-row items-center justify-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => setUploadModalOpen(true)}
-                      disabled={sampleImporting}
-                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-medium px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      <FileUp className="w-4 h-4" />
-                      Importar PDF, CSV ou Excel
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleImportSample(false).catch(() => {
-                          /* handled via toast */
-                        });
-                      }}
-                      disabled={sampleImporting}
-                      className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-sm font-medium px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      {sampleImporting ? (
-                        <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
-                      ) : (
-                        <Sparkles className="w-4 h-4 text-[#1D4ED8]" />
-                      )}
-                      {sampleImporting
-                        ? 'Analisando 83 páginas...'
-                        : 'Testar com Relatório Modelo CIOSP'}
-                    </button>
+              ) : (
+                /* Clean First-Run Empty State */
+                <div className="bg-white border border-[#E2E8F0] rounded-xl p-10 sm:p-14 max-w-2xl mx-auto mt-8 text-center">
+                  <div className="w-12 h-12 rounded-xl bg-[#EFF6FF] text-[#1D4ED8] flex items-center justify-center mx-auto mb-5">
+                    <Sparkles className="w-6 h-6" />
                   </div>
-                )}
-              </div>
-            )
-          ) : activeTab === 'dashboard' ? (
-            <DashboardView
-              detail={activeReportDetail}
-              reports={reports}
-              aiConfig={aiConfig}
-              canEdit={permissions.canEdit}
-              canDelete={permissions.canDelete}
-              onSelectReport={loadReportDetail}
-              onReanalyze={handleReanalyze}
-              onDeleteReport={handleDeleteReport}
-              onOpenIncident={handleOpenIncidentFromDashboard}
-            />
-          ) : activeTab === 'manchas' ? (
-            <CrimeHotspotsView
-              detail={activeReportDetail}
-              onOpenIncident={handleOpenIncidentFromDashboard}
-            />
-          ) : activeTab === 'impressao' ? (
-            <PrintableReportView
-              detail={activeReportDetail}
-              canExport={permissions.canExport}
-              getToken={getToken}
-              onOpenIncident={handleOpenIncidentFromDashboard}
-            />
-          ) : (
-            <IncidentsView
-              incidents={activeReportDetail.incidents}
-              vehicles={activeReportDetail.vehicles}
-              selectedIncidentId={selectedIncidentId}
-              onSelectIncident={(inc) => setSelectedIncidentId(inc ? inc.id : null)}
-            />
-          )}
+                  <h2 className="font-display text-2xl font-semibold text-[#0F172A]">
+                    Nenhum relatório policial importado nesta conta
+                  </h2>
+                  <p className="mt-2.5 text-sm text-[#475569] leading-relaxed max-w-lg mx-auto">
+                    {permissions.canImport
+                      ? 'Envie um Relatório de Serviço em PDF, CSV ou Excel para extrair automaticamente ocorrências, coordenadas GPS, manchas criminais PostGIS e gráficos interativos.'
+                      : 'Seu perfil atual é CONSULTA (somente leitura) e ainda não possui relatórios vinculados à sua conta.'}
+                  </p>
+
+                  {permissions.canImport && (
+                    <div className="mt-7 flex flex-col sm:flex-row items-center justify-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setUploadModalOpen(true)}
+                        disabled={sampleImporting}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-medium px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <FileUp className="w-4 h-4" />
+                        Importar PDF, CSV ou Excel
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleImportSample(false).catch(() => {
+                            /* handled via toast */
+                          });
+                        }}
+                        disabled={sampleImporting}
+                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#0F172A] text-sm font-medium px-5 py-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {sampleImporting ? (
+                          <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
+                        ) : (
+                          <Sparkles className="w-4 h-4 text-[#1D4ED8]" />
+                        )}
+                        {sampleImporting
+                          ? 'Analisando 83 páginas...'
+                          : 'Testar com Relatório Modelo CIOSP'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            ) : activeTab === 'dashboard' ? (
+              <DashboardView
+                detail={activeReportDetail}
+                reports={reports}
+                aiConfig={aiConfig}
+                canEdit={permissions.canEdit}
+                canDelete={permissions.canDelete}
+                onSelectReport={loadReportDetail}
+                onReanalyze={handleReanalyze}
+                onDeleteReport={handleDeleteReport}
+                onOpenIncident={handleOpenIncidentFromDashboard}
+              />
+            ) : activeTab === 'manchas' ? (
+              <CrimeHotspotsView
+                detail={activeReportDetail}
+                onOpenIncident={handleOpenIncidentFromDashboard}
+              />
+            ) : activeTab === 'impressao' ? (
+              <PrintableReportView
+                detail={activeReportDetail}
+                canExport={permissions.canExport}
+                getToken={getToken}
+                onOpenIncident={handleOpenIncidentFromDashboard}
+              />
+            ) : (
+              <IncidentsView
+                incidents={activeReportDetail.incidents}
+                vehicles={activeReportDetail.vehicles}
+                selectedIncidentId={selectedIncidentId}
+                onSelectIncident={(inc) => setSelectedIncidentId(inc ? inc.id : null)}
+              />
+            )}
+          </Suspense>
         </main>
       </div>
 
       {/* Upload Modal (ANALISTA / ADMINISTRADOR only) */}
-      {permissions.canImport && (
-        <UploadReportModal
-          isOpen={uploadModalOpen}
-          aiAuthorized={Boolean(aiConfig?.authorized)}
-          onClose={() => setUploadModalOpen(false)}
-          onUploadFile={handleUploadFile}
-          onImportSample={() => handleImportSample(false)}
-        />
+      {permissions.canImport && uploadModalOpen && (
+        <Suspense fallback={null}>
+          <UploadReportModal
+            isOpen={uploadModalOpen}
+            aiAuthorized={Boolean(aiConfig?.authorized)}
+            onClose={() => setUploadModalOpen(false)}
+            onUploadFile={handleUploadFile}
+            onImportSample={() => handleImportSample(false)}
+          />
+        </Suspense>
       )}
 
       {/* Self Password Change Modal */}
-      <ChangePasswordModal
-        isOpen={passwordModalOpen}
-        onClose={() => setPasswordModalOpen(false)}
-        onUpdatePassword={updatePassword}
-      />
+      {passwordModalOpen && (
+        <Suspense fallback={null}>
+          <ChangePasswordModal
+            isOpen={passwordModalOpen}
+            onClose={() => setPasswordModalOpen(false)}
+            onUpdatePassword={updatePassword}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

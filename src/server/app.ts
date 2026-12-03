@@ -18,7 +18,12 @@ import {
   clearLoginFailures,
   recordLoginFailure,
 } from '../middleware/rateLimit.ts';
-import { getDatabaseRuntimeInfo, isDatabaseConfigured, pool } from '../db/index.ts';
+import {
+  classifyDatabaseError,
+  diagnoseDatabaseConnection,
+  getDatabaseRuntimeInfo,
+  isDatabaseConfigured,
+} from '../db/index.ts';
 import { isPostgisAvailable, queryIncidentsWithinRadius } from '../db/spatial.ts';
 import {
   checkCpfAvailable,
@@ -65,6 +70,7 @@ import {
   adminRevokeSupabaseSessions,
   adminSetSupabaseUserBan,
   adminUpdateSupabaseUserPassword,
+  getSupabaseConfigDiagnostics,
   isSupabaseAdminConfigured,
   isSupabaseServerConfigured,
   sendSupabasePasswordResetEmail,
@@ -78,7 +84,10 @@ import {
   isValidLoginCpf,
   normalizeCpf,
 } from '../lib/cpf.ts';
-import { signServerSessionToken } from '../lib/local-auth.ts';
+import {
+  isLocalSessionSigningAvailable,
+  signServerSessionToken,
+} from '../lib/local-auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -312,29 +321,32 @@ export function createApiApp() {
   // Health & Public CPF Auth Endpoints (rate-limited, zero enumeration)
   // =========================================================================
   app.get('/api/health', async (_req, res) => {
-    const database = getDatabaseRuntimeInfo();
-    let databaseConnected = false;
-    if (database.configured) {
-      try {
-        await pool.query('SELECT 1');
-        databaseConnected = true;
-      } catch {
-        databaseConnected = false;
+    const database = await diagnoseDatabaseConnection();
+    const supabaseAuth = getSupabaseConfigDiagnostics();
+    const postgisAvailable = database.connected ? await isPostgisAvailable() : false;
+
+    const missingEnvVars: string[] = [];
+    if (!database.configured) {
+      missingEnvVars.push('DATABASE_URL');
+    }
+    for (const key of supabaseAuth.missingEnvVars) {
+      if (!missingEnvVars.includes(key)) {
+        missingEnvVars.push(key);
       }
     }
-    const postgis = databaseConnected ? await isPostgisAvailable() : false;
+
     res.json({
       ok: true,
-      database: {
-        ...database,
-        connected: databaseConnected,
-      },
-      spatialEngine: postgis ? 'postgis' : 'haversine',
+      database,
+      supabaseAuth,
+      missingEnvVars,
+      spatialEngine: postgisAvailable ? 'postgis' : 'haversine',
+      postgisAvailable,
       mapStack: 'leaflet+openstreetmap',
       authProvider: 'supabase',
       loginMethod: 'cpf',
-      supabaseConfigured: isSupabaseServerConfigured(),
-      adminProvisioningConfigured: isSupabaseAdminConfigured(),
+      supabaseConfigured: supabaseAuth.configured,
+      adminProvisioningConfigured: supabaseAuth.adminProvisioningConfigured,
     });
   });
 
@@ -411,8 +423,12 @@ export function createApiApp() {
         // Fall through cleanly to server-side credential verification
       }
 
-      // 2. Fallback path: verify scrypt hash in server-only auth_local_credentials
-      if (!sessionPayload && process.env.NODE_ENV !== 'test') {
+      // 2. Optional fallback path (dev/preview or explicit AUTH_JWT_SECRET; never random in-memory secret in production)
+      if (
+        !sessionPayload &&
+        process.env.NODE_ENV !== 'test' &&
+        isLocalSessionSigningAvailable()
+      ) {
         const localValid = await verifyLocalPasswordHash(profile.id, parsed.data.password);
         if (localValid) {
           const serverSession = signServerSessionToken({
@@ -456,29 +472,29 @@ export function createApiApp() {
         permissions: computePermissions(profile.perfilAcesso),
       });
     } catch (error: unknown) {
-      console.error('CPF login error:', error);
-      const errObj = error as { code?: string; cause?: { code?: string }; message?: string };
-      const pgCode = errObj?.code || errObj?.cause?.code || '';
+      const classified = classifyDatabaseError(error);
+      const errObj = error as { code?: string; cause?: { code?: string } };
+      const pgCode = errObj?.code || errObj?.cause?.code || classified.pgCode || '';
       const rawMsg = error instanceof Error ? error.message : '';
+
+      // Sanitized private server log (never logs credentials, passwords, or full DATABASE_URL)
+      console.error('CPF login failed:', {
+        diagnostic: classified.diagnostic,
+        pgCode: pgCode || null,
+        errno: classified.errno,
+        syscall: classified.syscall,
+      });
 
       let message = 'Erro ao autenticar. Tente novamente.';
       if (rawMsg.includes('não configurado')) {
         message = rawMsg;
       } else if (pgCode === '42P01' || pgCode === '42703') {
         message =
-          'Estrutura de autenticação ausente no banco de dados. Execute supabase/schema.sql no SQL Editor do Supabase.';
-      } else if (
-        ['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', '28P01', '28000', 'XX000', 'SELF_SIGNED_CERT_IN_CHAIN'].includes(
-          pgCode
-        ) ||
-        /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|password authentication failed|Tenant or user not found|certificate/i.test(
-          rawMsg
-        )
-      ) {
-        message =
-          'Não foi possível conectar ao banco de dados PostgreSQL/Supabase. Verifique DATABASE_URL e as variáveis de ambiente na Vercel.';
+          'Estrutura de autenticação ausente no banco de dados. Execute supabase/schema.sql e supabase/migrations/003_cpf_auth_first_login_password.sql no SQL Editor do Supabase.';
+      } else if (classified.diagnostic !== 'connection_error') {
+        message = classified.hint;
       }
-      return res.status(503).json({ error: message });
+      return res.status(503).json({ error: message, code: classified.diagnostic });
     }
   });
 

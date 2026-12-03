@@ -1,0 +1,31 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "lib": ["ES2022"],
+    "types": ["node"],
+    "skipLibCheck": true,
+    "moduleResolution": "bundler",
+    "isolatedModules": true,
+    "moduleDetection": "force",
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "include": [
+    "api",
+    "server.ts",
+    "vite.config.ts",
+    "src/server",
+    "src/db",
+    "src/middleware",
+    "src/lib/ciospParser.ts",
+    "src/lib/spreadsheetParser.ts",
+    "src/lib/openrouter.ts",
+    "src/lib/supabase-server.ts",
+    "src/lib/local-auth.ts",
+    "src/lib/cpf.ts",
+    "src/types.ts",
+    "scripts"
+  ],
+  "exclude": ["dist"]
+}

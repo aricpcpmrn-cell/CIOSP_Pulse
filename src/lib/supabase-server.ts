@@ -15,8 +15,10 @@ export interface SupabasePasswordSession {
   userId: string;
 }
 
-let cachedVerifierClient: SupabaseClient | null | undefined;
-let cachedAdminClient: SupabaseClient | null | undefined;
+let cachedVerifierKey = '';
+let cachedVerifierClient: SupabaseClient | null = null;
+let cachedAdminKey = '';
+let cachedAdminClient: SupabaseClient | null = null;
 
 type TestSignInHook = (
   email: string,
@@ -31,31 +33,33 @@ export function setTestSignInHook(fn: TestSignInHook | null) {
   testSignInHook = fn;
 }
 
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+}
+
 function getSupabaseUrl(): string {
   return (
-    process.env.SUPABASE_URL?.trim() ||
-    process.env.VITE_SUPABASE_URL?.trim() ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() ||
-    ''
+    cleanEnvValue(process.env.SUPABASE_URL) ||
+    cleanEnvValue(process.env.VITE_SUPABASE_URL) ||
+    cleanEnvValue(process.env.NEXT_PUBLIC_SUPABASE_URL)
   );
 }
 
 function getSupabaseAnonKey(): string {
   return (
-    process.env.SUPABASE_ANON_KEY?.trim() ||
-    process.env.VITE_SUPABASE_ANON_KEY?.trim() ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ||
-    process.env.SUPABASE_PUBLISHABLE_KEY?.trim() ||
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY?.trim() ||
-    ''
+    cleanEnvValue(process.env.SUPABASE_ANON_KEY) ||
+    cleanEnvValue(process.env.VITE_SUPABASE_ANON_KEY) ||
+    cleanEnvValue(process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY) ||
+    cleanEnvValue(process.env.SUPABASE_PUBLISHABLE_KEY) ||
+    cleanEnvValue(process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY)
   );
 }
 
 function getSupabaseServiceRoleKey(): string {
   return (
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    process.env.SUPABASE_SECRET_KEY?.trim() ||
-    ''
+    cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY) ||
+    cleanEnvValue(process.env.SUPABASE_SECRET_KEY)
   );
 }
 
@@ -69,18 +73,52 @@ export function isSupabaseAdminConfigured(): boolean {
   return Boolean(getSupabaseUrl() && getSupabaseServiceRoleKey());
 }
 
+export function getSupabaseConfigDiagnostics(): {
+  configured: boolean;
+  adminProvisioningConfigured: boolean;
+  status: 'ok' | 'missing_url' | 'missing_anon_key' | 'missing_service_role_key';
+  missingEnvVars: string[];
+} {
+  const hasUrl = Boolean(getSupabaseUrl());
+  const hasAnon = Boolean(getSupabaseAnonKey());
+  const hasServiceRole = Boolean(getSupabaseServiceRoleKey());
+  const missingEnvVars: string[] = [];
+
+  if (!hasUrl) missingEnvVars.push('SUPABASE_URL');
+  if (!hasAnon) missingEnvVars.push('VITE_SUPABASE_ANON_KEY');
+  if (!hasServiceRole) missingEnvVars.push('SUPABASE_SERVICE_ROLE_KEY');
+
+  const status = !hasUrl
+    ? 'missing_url'
+    : !hasAnon && !hasServiceRole
+      ? 'missing_anon_key'
+      : !hasServiceRole
+        ? 'missing_service_role_key'
+        : 'ok';
+
+  return {
+    configured: Boolean(hasUrl && (hasAnon || hasServiceRole)),
+    adminProvisioningConfigured: Boolean(hasUrl && hasServiceRole),
+    status,
+    missingEnvVars,
+  };
+}
+
 /**
  * Uses the public anon key when available for regular user authentication and JWT verification,
  * avoiding unnecessary usage of service_role.
  */
 function getSupabaseVerifierClient(): SupabaseClient | null {
-  if (cachedVerifierClient !== undefined) return cachedVerifierClient;
   const url = getSupabaseUrl();
   const key = getSupabaseAnonKey() || getSupabaseServiceRoleKey();
   if (!url || !key) {
-    cachedVerifierClient = null;
     return null;
   }
+  const cacheId = `${url}|${key.length}`;
+  if (cachedVerifierClient && cachedVerifierKey === cacheId) {
+    return cachedVerifierClient;
+  }
+  cachedVerifierKey = cacheId;
   cachedVerifierClient = createClient(url, key, {
     auth: {
       persistSession: false,
@@ -96,13 +134,16 @@ function getSupabaseVerifierClient(): SupabaseClient | null {
  * NEVER exposed to the browser and NEVER used without explicit RBAC checks.
  */
 export function getSupabaseAdminClient(): SupabaseClient | null {
-  if (cachedAdminClient !== undefined) return cachedAdminClient;
   const url = getSupabaseUrl();
   const serviceKey = getSupabaseServiceRoleKey();
   if (!url || !serviceKey) {
-    cachedAdminClient = null;
     return null;
   }
+  const cacheId = `${url}|${serviceKey.length}`;
+  if (cachedAdminClient && cachedAdminKey === cacheId) {
+    return cachedAdminClient;
+  }
+  cachedAdminKey = cacheId;
   cachedAdminClient = createClient(url, serviceKey, {
     auth: {
       persistSession: false,

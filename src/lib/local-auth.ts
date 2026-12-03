@@ -3,19 +3,59 @@ import { VerifiedAuthIdentity } from './supabase-server.ts';
 
 const SERVER_JWT_AUD = 'ciosp-server';
 const SERVER_JWT_TTL_SECONDS = 60 * 60 * 12; // 12 hours
-const EPHEMERAL_FALLBACK_SEED = crypto.randomBytes(32).toString('hex');
 
-function getServerSigningKey(): Buffer {
-  const seed =
-    process.env.AUTH_JWT_SECRET?.trim() ||
-    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
-    process.env.SUPABASE_SECRET_KEY?.trim() ||
-    process.env.SQL_PASSWORD?.trim() ||
-    process.env.DATABASE_URL?.trim() ||
-    process.env.POSTGRES_URL?.trim() ||
-    process.env.DIRECT_URL?.trim() ||
-    EPHEMERAL_FALLBACK_SEED;
-  return crypto.createHash('sha256').update(`ciosp-jwt-v1:${seed}`).digest();
+// Non-production dev/preview fallback seed (strictly disabled in Vercel/production runtimes)
+let devOnlyEphemeralSeed: string | null = null;
+
+function isProductionRuntime(): boolean {
+  return Boolean(process.env.VERCEL || process.env.NODE_ENV === 'production');
+}
+
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+}
+
+/**
+ * Resolves the HMAC signing key for optional server-issued fallback sessions.
+ *
+ * Production / Vercel policy:
+ * - Native Supabase Auth JWTs are always the primary session mechanism.
+ * - Random in-memory secrets are NEVER used in production (they break across Serverless instances).
+ * - Server fallback signing in production requires an explicit AUTH_JWT_SECRET (>= 32 chars).
+ */
+function getServerSigningKey(): Buffer | null {
+  const explicitSecret = cleanEnvValue(process.env.AUTH_JWT_SECRET);
+  if (explicitSecret.length >= 32) {
+    return crypto.createHash('sha256').update(`ciosp-jwt-v1:${explicitSecret}`).digest();
+  }
+
+  if (isProductionRuntime()) {
+    return null;
+  }
+
+  // Local development / preview convenience fallback only (non-production)
+  const devSeed =
+    explicitSecret ||
+    cleanEnvValue(process.env.SUPABASE_SERVICE_ROLE_KEY) ||
+    cleanEnvValue(process.env.SUPABASE_SECRET_KEY) ||
+    cleanEnvValue(process.env.SQL_PASSWORD) ||
+    cleanEnvValue(process.env.DATABASE_URL) ||
+    cleanEnvValue(process.env.POSTGRES_URL) ||
+    cleanEnvValue(process.env.DIRECT_URL);
+
+  if (devSeed) {
+    return crypto.createHash('sha256').update(`ciosp-jwt-v1:${devSeed}`).digest();
+  }
+
+  if (!devOnlyEphemeralSeed) {
+    devOnlyEphemeralSeed = crypto.randomBytes(32).toString('hex');
+  }
+  return crypto.createHash('sha256').update(`ciosp-jwt-v1:${devOnlyEphemeralSeed}`).digest();
+}
+
+export function isLocalSessionSigningAvailable(): boolean {
+  return getServerSigningKey() !== null;
 }
 
 export function hashPasswordScrypt(password: string): string {
@@ -44,6 +84,13 @@ export function signServerSessionToken(params: {
   email: string;
   displayName: string | null;
 }): { access_token: string; refresh_token: string; expires_at: number } {
+  const signingKey = getServerSigningKey();
+  if (!signingKey) {
+    throw new Error(
+      'Assinatura de sessão local desabilitada em produção. Utilize Supabase Auth nativo ou configure AUTH_JWT_SECRET (>= 32 caracteres).'
+    );
+  }
+
   const iat = Math.floor(Date.now() / 1000);
   const exp = iat + SERVER_JWT_TTL_SECONDS;
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
@@ -59,7 +106,7 @@ export function signServerSessionToken(params: {
   ).toString('base64url');
   const signingInput = `${header}.${payload}`;
   const signature = crypto
-    .createHmac('sha256', getServerSigningKey())
+    .createHmac('sha256', signingKey)
     .update(signingInput)
     .digest('base64url');
 
@@ -72,6 +119,9 @@ export function signServerSessionToken(params: {
 }
 
 export function verifyServerSessionToken(token: string): VerifiedAuthIdentity | null {
+  const signingKey = getServerSigningKey();
+  if (!signingKey) return null;
+
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   const [headerB64, payloadB64, sigB64] = parts;
@@ -95,7 +145,7 @@ export function verifyServerSessionToken(token: string): VerifiedAuthIdentity | 
     }
 
     const expectedSig = crypto
-      .createHmac('sha256', getServerSigningKey())
+      .createHmac('sha256', signingKey)
       .update(`${headerB64}.${payloadB64}`)
       .digest();
     const providedSig = Buffer.from(sigB64, 'base64url');

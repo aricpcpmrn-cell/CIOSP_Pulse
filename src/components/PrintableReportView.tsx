@@ -30,12 +30,7 @@ import {
   classifyPriorityCrime,
   resolveIncidentNeighborhood,
 } from '../lib/crimeReportUtils.ts';
-import { generatePriorityCrimePdf } from '../lib/pdfReportGenerator.ts';
-import {
-  RenderedPdfPage,
-  printRenderedPdfPages,
-  renderPdfBlobToImages,
-} from '../lib/pdfPageRenderer.ts';
+import type { RenderedPdfPage } from '../lib/pdfPageRenderer.ts';
 import {
   OSM_TILE_PROVIDERS,
   OsmTileProviderId,
@@ -257,6 +252,7 @@ export function PrintableReportView({
       }
     }
 
+    const { generatePriorityCrimePdf } = await import('../lib/pdfReportGenerator.ts');
     return generatePriorityCrimePdf({
       report: detail.report,
       items: filteredItems,
@@ -317,6 +313,7 @@ export function PrintableReportView({
     try {
       await authorizeAndAuditExport('pdf');
       const { blob, fileName } = await buildRealPdf();
+      const { renderPdfBlobToImages } = await import('../lib/pdfPageRenderer.ts');
       const pages = await renderPdfBlobToImages(blob, 2);
       if (previewPdf?.url) {
         URL.revokeObjectURL(previewPdf.url);
@@ -341,6 +338,9 @@ export function PrintableReportView({
     try {
       await authorizeAndAuditExport('print');
       const { blob, fileName } = await buildRealPdf();
+      const { printRenderedPdfPages, renderPdfBlobToImages } = await import(
+        '../lib/pdfPageRenderer.ts'
+      );
       const pages = await renderPdfBlobToImages(blob, 2.2);
       const printed = await printRenderedPdfPages(pages, fileName);
 
@@ -369,6 +369,7 @@ export function PrintableReportView({
 
   const handlePrintFromPreview = async () => {
     if (!previewPdf) return;
+    const { printRenderedPdfPages } = await import('../lib/pdfPageRenderer.ts');
     const printed = await printRenderedPdfPages(previewPdf.pages, previewPdf.fileName);
     if (!printed) {
       triggerBlobDownload(previewPdf.url, previewPdf.fileName);
