@@ -4,19 +4,27 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  Cell,
   LabelList,
+  Pie,
+  PieChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
 import {
+  Activity,
   BarChart2,
+  CalendarDays,
+  Clock,
   Download,
   Eye,
+  Flame,
   Loader2,
   MapPin,
   Printer,
+  Table2,
   X,
   ZoomIn,
   ZoomOut,
@@ -31,6 +39,11 @@ import {
   resolveIncidentLocation,
 } from '../lib/crimeReportUtils.ts';
 import type { RenderedPdfPage } from '../lib/pdfPageRenderer.ts';
+import {
+  ANALYTICS_PALETTE,
+  PRINT_TIME_SLOTS,
+  computeReportPrintAnalytics,
+} from '../lib/printAnalytics.ts';
 import {
   OSM_TILE_PROVIDERS,
   OsmTileProviderId,
@@ -259,6 +272,11 @@ export function PrintableReportView({
       .slice(0, 10);
   }, [filteredItems]);
 
+  const printAnalytics = useMemo(
+    () => computeReportPrintAnalytics(detail.incidents),
+    [detail.incidents]
+  );
+
   const generatedDateLabel = useMemo(() => {
     return new Date().toLocaleString('pt-BR', {
       day: '2-digit',
@@ -270,7 +288,7 @@ export function PrintableReportView({
   }, []);
 
   const buildRealPdf = async () => {
-    // Compose OpenStreetMap/CARTO basemap + R/F/A/H pins locally on canvas (zero Google APIs, zero external geocoding)
+    // Compose OpenStreetMap basemap + R/F/A/H/T pins locally on canvas (zero Google APIs, zero external geocoding)
     let osmMapDataUrl: string | null = null;
     if (geoItems.length > 0) {
       try {
@@ -294,6 +312,7 @@ export function PrintableReportView({
       enabledTypes,
       chartMode,
       staticMapDataUrl: osmMapDataUrl,
+      analytics: printAnalytics,
     });
   };
 
@@ -891,82 +910,425 @@ export function PrintableReportView({
           )}
         </section>
 
-        {/* Section 3: Detailed Table */}
-        <section className="border border-[#E2E8F0] rounded-xl overflow-hidden">
-          <div className="px-5 py-3 border-b border-[#E2E8F0] bg-[#F8FAFC] flex items-center justify-between gap-2">
-            <h3 className="font-display text-sm font-semibold text-[#0F172A]">
-              3. Relação Nominal das Ocorrências Filtradas ({filteredItems.length})
-            </h3>
-            <span className="text-[11px] text-[#64748B]">
-              Roubo · Furto · Arrombamento · Homicídio · Tent. de Homicídio
-            </span>
+        {/* Sections 3 & 4: Natureza (Tipologia Criminal) + Motivos de Finalização dos Chamados */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Section 3: Natureza (Tipologia Criminal) */}
+          <section className="lg:col-span-6 border border-[#E2E8F0] rounded-xl p-5 flex flex-col">
+            <div className="pb-3 border-b border-[#F1F5F9]">
+              <div className="flex items-center gap-2">
+                <Flame className="w-4 h-4 text-[#EF4444] shrink-0" />
+                <h3 className="font-display text-sm font-semibold text-[#0F172A]">
+                  3. Natureza (Tipologia Criminal)
+                </h3>
+              </div>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                Principais naturezas finais confirmadas no período ({printAnalytics.totalIncidents} ocorrências)
+              </p>
+            </div>
+
+            {printAnalytics.natureRanking.length === 0 ? (
+              <p className="py-12 text-center text-sm text-[#64748B]">
+                Nenhuma natureza registrada neste período.
+              </p>
+            ) : (
+              <div className="h-[300px] w-full mt-4">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={printAnalytics.natureRanking}
+                    layout="vertical"
+                    margin={{ top: 4, right: 32, left: 4, bottom: 4 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="#F1F5F9" horizontal={false} />
+                    <XAxis
+                      type="number"
+                      allowDecimals={false}
+                      tick={{ fontSize: 10, fill: '#64748B' }}
+                      tickLine={{ stroke: '#CBD5E1' }}
+                      axisLine={{ stroke: '#CBD5E1' }}
+                    />
+                    <YAxis
+                      type="category"
+                      dataKey="axisLabel"
+                      width={150}
+                      tick={{ fontSize: 10, fill: '#334155', fontWeight: 500 }}
+                      tickLine={{ stroke: '#CBD5E1' }}
+                      axisLine={{ stroke: '#CBD5E1' }}
+                    />
+                    <Tooltip
+                      cursor={{ fill: '#F8FAFC' }}
+                      formatter={(val: unknown) => [`${val} ocorrências`, 'Volume']}
+                      labelFormatter={(_label, payload) =>
+                        payload?.[0]?.payload?.rawLabel ?? ''
+                      }
+                      contentStyle={{
+                        backgroundColor: '#FFFFFF',
+                        borderColor: '#CBD5E1',
+                        borderRadius: '8px',
+                        fontSize: '12px',
+                      }}
+                    />
+                    <Bar dataKey="count" radius={[0, 4, 4, 0]} barSize={22} isAnimationActive={false}>
+                      {printAnalytics.natureRanking.map((entry) => (
+                        <Cell key={entry.rawLabel} fill={entry.color} />
+                      ))}
+                      <LabelList
+                        dataKey="count"
+                        position="right"
+                        style={{
+                          fill: '#0F172A',
+                          fontSize: 10,
+                          fontWeight: 700,
+                          fontFamily: 'JetBrains Mono, monospace',
+                        }}
+                      />
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </section>
+
+          {/* Section 4: Motivos de Finalização dos Chamados */}
+          <section className="lg:col-span-6 border border-[#E2E8F0] rounded-xl p-5 flex flex-col">
+            <div className="pb-3 border-b border-[#F1F5F9]">
+              <div className="flex items-center gap-2">
+                <Activity className="w-4 h-4 text-[#10B981] shrink-0" />
+                <h3 className="font-display text-sm font-semibold text-[#0F172A]">
+                  4. Motivos de Finalização dos Chamados
+                </h3>
+              </div>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                Proporção dos motivos de encerramento das ocorrências finalizadas ({printAnalytics.totalIncidents} registros)
+              </p>
+            </div>
+
+            {printAnalytics.finalizationData.length === 0 ? (
+              <p className="py-12 text-center text-sm text-[#64748B]">
+                Nenhum motivo de finalização disponível neste período.
+              </p>
+            ) : (
+              <div className="flex-1 flex flex-col items-center justify-center pt-3">
+                <div className="h-[220px] w-full max-w-[300px]">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={printAnalytics.finalizationData}
+                        dataKey="value"
+                        nameKey="label"
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={50}
+                        outerRadius={92}
+                        paddingAngle={3}
+                        stroke="#FFFFFF"
+                        strokeWidth={2}
+                        isAnimationActive={false}
+                      >
+                        {printAnalytics.finalizationData.map((slice) => (
+                          <Cell key={slice.label} fill={slice.color} />
+                        ))}
+                      </Pie>
+                      <Tooltip
+                        formatter={(
+                          val: unknown,
+                          _name: unknown,
+                          item: { payload?: { pct?: number } }
+                        ) => [`${val} chamados (${item?.payload?.pct ?? 0}%)`, 'Encerramentos']}
+                        contentStyle={{
+                          backgroundColor: '#FFFFFF',
+                          borderColor: '#CBD5E1',
+                          borderRadius: '8px',
+                          fontSize: '12px',
+                        }}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5">
+                  {printAnalytics.finalizationData.map((slice) => (
+                    <div
+                      key={slice.label}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-medium"
+                    >
+                      <span
+                        className="w-2.5 h-2.5 rounded-[2px] shrink-0"
+                        style={{ backgroundColor: slice.color }}
+                      />
+                      <span style={{ color: slice.color }}>
+                        {slice.label.length > 30 ? `${slice.label.slice(0, 29)}…` : slice.label} (
+                        {slice.value} · {slice.pct}%)
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+
+        {/* Sections 5 & 6: Horários de Maior Incidência (00h–23h) + Distribuição por Dia da Semana */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Section 5: Horários de Maior Incidência (00h–23h) */}
+          <section className="lg:col-span-7 border border-[#E2E8F0] rounded-xl p-5">
+            <div className="pb-3 border-b border-[#F1F5F9] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Clock className="w-4 h-4 text-[#3B82F6] shrink-0" />
+                  <h3 className="font-display text-sm font-semibold text-[#0F172A]">
+                    5. Horários de Maior Incidência (00h–23h)
+                  </h3>
+                </div>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Distribuição horária das ocorrências finalizadas (faixas de pico destacadas em vermelho)
+                </p>
+              </div>
+              {printAnalytics.hourlyDistribution.peakHourLabel && (
+                <span className="font-mono text-[11px] font-semibold text-red-700 tabular-nums">
+                  Pico: {printAnalytics.hourlyDistribution.peakHourLabel} (
+                  {printAnalytics.hourlyDistribution.maxHourVal})
+                </span>
+              )}
+            </div>
+
+            <div className="h-[240px] w-full mt-4">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={printAnalytics.hourlyDistribution.buckets}
+                  margin={{ top: 18, right: 8, left: -22, bottom: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#F1F5F9" vertical={false} />
+                  <XAxis
+                    dataKey="hourLabel"
+                    tick={{ fontSize: 10, fill: '#64748B' }}
+                    tickLine={false}
+                    axisLine={{ stroke: '#E2E8F0' }}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    tick={{ fontSize: 10, fill: '#64748B' }}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <Tooltip
+                    cursor={{ fill: '#F8FAFC' }}
+                    formatter={(val: unknown) => [`${val} ocorrências`, 'Volume']}
+                    contentStyle={{
+                      backgroundColor: '#FFFFFF',
+                      borderColor: '#CBD5E1',
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Bar dataKey="total" radius={[4, 4, 0, 0]} barSize={15} isAnimationActive={false}>
+                    {printAnalytics.hourlyDistribution.buckets.map((b) => {
+                      const isPeak =
+                        b.total > 0 &&
+                        b.total >= printAnalytics.hourlyDistribution.maxHourVal * 0.8;
+                      return (
+                        <Cell
+                          key={b.hourLabel}
+                          fill={isPeak ? '#EF4444' : '#3B82F6'}
+                          fillOpacity={b.total === 0 ? 0.15 : isPeak ? 1 : 0.84}
+                        />
+                      );
+                    })}
+                    <LabelList
+                      dataKey="total"
+                      position="top"
+                      formatter={(v: unknown) => (Number(v) > 0 ? String(v) : '')}
+                      style={{
+                        fill: '#334155',
+                        fontSize: 9,
+                        fontWeight: 600,
+                        fontFamily: 'JetBrains Mono, monospace',
+                      }}
+                    />
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </section>
+
+          {/* Section 6: Distribuição por Dia da Semana */}
+          <section className="lg:col-span-5 border border-[#E2E8F0] rounded-xl p-5">
+            <div className="pb-3 border-b border-[#F1F5F9] flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <CalendarDays className="w-4 h-4 text-[#8B5CF6] shrink-0" />
+                  <h3 className="font-display text-sm font-semibold text-[#0F172A]">
+                    6. Distribuição por Dia da Semana
+                  </h3>
+                </div>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Volume de acionamentos por dia da semana no período
+                </p>
+              </div>
+              {printAnalytics.weekdayDistribution.peakDayLabel && (
+                <span className="font-mono text-[11px] font-semibold text-[#6D28D9] tabular-nums">
+                  Maior volume: {printAnalytics.weekdayDistribution.peakDayLabel}
+                </span>
+              )}
+            </div>
+
+            <div className="h-[240px] w-full mt-4">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={printAnalytics.weekdayDistribution.counts}
+                  margin={{ top: 18, right: 8, left: -22, bottom: 0 }}
+                >
+                  <CartesianGrid strokeDasharray="3 3" stroke="#F1F5F9" vertical={false} />
+                  <XAxis
+                    dataKey="day"
+                    tick={{ fontSize: 11, fill: '#475569', fontWeight: 600 }}
+                    tickLine={false}
+                    axisLine={{ stroke: '#E2E8F0' }}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    tick={{ fontSize: 10, fill: '#64748B' }}
+                    tickLine={false}
+                    axisLine={false}
+                  />
+                  <Tooltip
+                    cursor={{ fill: '#F8FAFC' }}
+                    formatter={(val: unknown) => [`${val} ocorrências`, 'Total']}
+                    contentStyle={{
+                      backgroundColor: '#FFFFFF',
+                      borderColor: '#CBD5E1',
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                    }}
+                  />
+                  <Bar dataKey="total" radius={[4, 4, 0, 0]} barSize={28} isAnimationActive={false}>
+                    {printAnalytics.weekdayDistribution.counts.map((d, idx) => (
+                      <Cell
+                        key={d.day}
+                        fill={
+                          d.total > 0 && d.total === printAnalytics.weekdayDistribution.maxDayVal
+                            ? '#8B5CF6'
+                            : ANALYTICS_PALETTE[idx % ANALYTICS_PALETTE.length]
+                        }
+                        fillOpacity={d.total === 0 ? 0.18 : 0.9}
+                      />
+                    ))}
+                    <LabelList
+                      dataKey="total"
+                      position="top"
+                      formatter={(v: unknown) => (Number(v) > 0 ? String(v) : '')}
+                      style={{
+                        fill: '#0F172A',
+                        fontSize: 10,
+                        fontWeight: 700,
+                        fontFamily: 'JetBrains Mono, monospace',
+                      }}
+                    />
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </section>
+        </div>
+
+        {/* Section 7: Matriz Mancha Temporal × Batalhão */}
+        <section className="border border-[#E2E8F0] rounded-xl p-5">
+          <div className="pb-3.5 border-b border-[#F1F5F9] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="flex items-center gap-2">
+                <Table2 className="w-4 h-4 text-[#1D4ED8] shrink-0" />
+                <h3 className="font-display text-sm font-semibold text-[#0F172A]">
+                  7. Matriz Mancha Temporal × Batalhão
+                </h3>
+              </div>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                Concentração de ocorrências finalizadas por batalhão (RA) e turno do dia
+              </p>
+            </div>
+            <div className="flex items-center gap-2 text-[10px] text-[#64748B]">
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-xs bg-blue-50 border border-blue-200" /> Baixa
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-xs bg-blue-200" /> Moderada
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-xs bg-amber-400/80" /> Alta
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="w-2.5 h-2.5 rounded-xs bg-red-600" /> Crítica
+              </span>
+            </div>
           </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] text-[10px] uppercase tracking-wider text-[#64748B]">
-                  <th className="py-2.5 pl-4 pr-2 font-semibold">Tipo</th>
-                  <th className="py-2.5 px-2 font-semibold">Protocolo / Data</th>
-                  <th className="py-2.5 px-2 font-semibold">Natureza</th>
-                  <th className="py-2.5 px-2 font-semibold">Bairro</th>
-                  <th className="py-2.5 px-2 font-semibold">Endereço</th>
-                  <th className="py-2.5 pl-2 pr-4 font-semibold text-right">Batalhão</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#F1F5F9]">
-                {filteredItems.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-10 text-center text-[#64748B]">
-                      Nenhuma ocorrência encontrada para os filtros selecionados.
+          {printAnalytics.temporalMatrix.rows.length === 0 ? (
+            <p className="py-10 text-center text-sm text-[#64748B]">
+              Sem registros para compor a matriz temporal.
+            </p>
+          ) : (
+            <div className="overflow-x-auto mt-4">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#E2E8F0] text-[#64748B] uppercase tracking-wider text-[11px]">
+                    <th className="py-2 pr-3 font-semibold">Batalhão (RA)</th>
+                    {PRINT_TIME_SLOTS.map((slot) => (
+                      <th key={slot.id} className="py-2 px-2 font-semibold text-center">
+                        <div>{slot.label}</div>
+                        <div className="font-mono font-normal text-[10px]">{slot.range}</div>
+                      </th>
+                    ))}
+                    <th className="py-2 pl-3 font-semibold text-right">Total</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {printAnalytics.temporalMatrix.rows.map((row) => (
+                    <tr key={row.battalion}>
+                      <td className="py-2 pr-3 font-medium text-[#0F172A]">{row.battalion}</td>
+                      {PRINT_TIME_SLOTS.map((slot) => {
+                        const val = row[slot.id];
+                        const ratio = val / printAnalytics.temporalMatrix.maxCell;
+                        const bgStyle =
+                          val === 0
+                            ? 'bg-[#F8FAFC] text-[#94A3B8]'
+                            : ratio >= 0.75
+                              ? 'bg-red-600 text-white font-semibold'
+                              : ratio >= 0.45
+                                ? 'bg-amber-400/80 text-[#0F172A] font-semibold'
+                                : ratio >= 0.2
+                                  ? 'bg-blue-200/80 text-[#0F172A] font-medium'
+                                  : 'bg-blue-50 text-[#1D4ED8]';
+                        return (
+                          <td key={slot.id} className="py-1.5 px-1.5 text-center">
+                            <div className={`rounded-md py-1.5 font-mono tabular-nums ${bgStyle}`}>
+                              {val}
+                            </div>
+                          </td>
+                        );
+                      })}
+                      <td className="py-2 pl-3 text-right font-mono font-semibold text-[#0F172A] tabular-nums">
+                        {row.total}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-[#CBD5E1] bg-[#F8FAFC] font-semibold text-[#0F172A]">
+                    <td className="py-2.5 pr-3 pl-2">Total Geral</td>
+                    {PRINT_TIME_SLOTS.map((slot) => (
+                      <td
+                        key={slot.id}
+                        className="py-2.5 px-2 text-center font-mono tabular-nums"
+                      >
+                        {printAnalytics.temporalMatrix.totals[slot.id]}
+                      </td>
+                    ))}
+                    <td className="py-2.5 pl-3 pr-2 text-right font-mono tabular-nums">
+                      {printAnalytics.temporalMatrix.totals.total}
                     </td>
                   </tr>
-                ) : (
-                  filteredItems.map(({ incident, crimeType, neighborhood, address }) => {
-                    const meta = PRIORITY_CRIME_META[crimeType];
-                    return (
-                      <tr
-                        key={incident.id}
-                        onClick={() => onOpenIncident(incident)}
-                        className="hover:bg-[#F8FAFC] cursor-pointer"
-                      >
-                        <td className="py-2.5 pl-4 pr-2 font-semibold whitespace-nowrap">
-                          <span
-                            className="inline-flex items-center gap-1.5"
-                            style={{ color: meta.color }}
-                          >
-                            <span
-                              className="w-2 h-2 rounded-full shrink-0"
-                              style={{ backgroundColor: meta.color }}
-                            />
-                            {meta.label}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2 font-mono text-[11px] text-[#0F172A] whitespace-nowrap">
-                          <div>{incident.protocol}</div>
-                          <div className="text-[10px] text-[#64748B] tabular-nums">
-                            {incident.triggeredAt ?? '—'}
-                          </div>
-                        </td>
-                        <td className="py-2.5 px-2 text-[#0F172A] max-w-[190px]">
-                          {incident.finalNature ?? 'Não classificada'}
-                        </td>
-                        <td className="py-2.5 px-2 font-medium text-[#0F172A] whitespace-nowrap">
-                          {neighborhood}
-                        </td>
-                        <td className="py-2.5 px-2 text-[#475569] max-w-[260px]">
-                          {address ?? '—'}
-                        </td>
-                        <td className="py-2.5 pl-2 pr-4 text-right font-mono text-[11px] text-[#334155] whitespace-nowrap">
-                          {incident.battalion ?? '—'}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                </tfoot>
+              </table>
+            </div>
+          )}
         </section>
       </article>
 

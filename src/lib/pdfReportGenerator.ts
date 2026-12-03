@@ -6,6 +6,12 @@ import {
   PRIORITY_CRIME_ORDER,
   PriorityCrimeType,
 } from './crimeReportUtils.ts';
+import {
+  ANALYTICS_PALETTE_RGB,
+  PRINT_TIME_SLOTS,
+  ReportPrintAnalytics,
+  computeReportPrintAnalytics,
+} from './printAnalytics.ts';
 
 export interface PdfCrimeItem {
   incident: ReportIncident;
@@ -33,6 +39,7 @@ export interface GeneratePriorityPdfOptions {
   enabledTypes: Record<PriorityCrimeType, boolean>;
   chartMode: 'empilhado' | 'total';
   staticMapDataUrl: string | null;
+  analytics?: ReportPrintAnalytics;
 }
 
 type RgbTuple = [number, number, number];
@@ -344,11 +351,368 @@ function drawVectorColumnChart(
   }
 }
 
+function drawCardFrame(
+  doc: jsPDF,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  title: string,
+  subtitle?: string
+): number {
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.3);
+  doc.setFillColor(255, 255, 255);
+  doc.roundedRect(x, y, w, h, 2, 2, 'FD');
+
+  const headerH = subtitle ? 11.5 : 8;
+  doc.setFillColor(248, 250, 252);
+  doc.rect(x + 0.2, y + 0.2, w - 0.4, headerH, 'F');
+  doc.setDrawColor(226, 232, 240);
+  doc.setLineWidth(0.2);
+  doc.line(x, y + headerH, x + w, y + headerH);
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.2);
+  doc.setTextColor(15, 23, 42);
+  doc.text(sanitizePdfText(title), x + 3.2, y + 5.1);
+
+  if (subtitle) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text(sanitizePdfText(subtitle), x + 3.2, y + 9.4);
+  }
+
+  return y + headerH;
+}
+
+function drawNatureHorizontalChart(
+  doc: jsPDF,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  analytics: ReportPrintAnalytics
+) {
+  const rows = analytics.natureRanking;
+  if (rows.length === 0) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text('Nenhuma natureza registrada neste período.', x + w / 2, y + h / 2, {
+      align: 'center',
+    });
+    return;
+  }
+
+  const maxVal = Math.max(...rows.map((r) => r.count), 1);
+  const padTop = 5;
+  const padBottom = 4;
+  const availH = h - padTop - padBottom;
+  const rowStep = Math.min(12.2, availH / rows.length);
+  const barH = Math.min(4.8, rowStep * 0.42);
+  const barX = x + 3.5;
+  const barMaxW = w - 20;
+
+  rows.forEach((row, idx) => {
+    const ry = y + padTop + idx * rowStep;
+    const label = sanitizePdfText(row.rawLabel).toUpperCase();
+    const trimmed = label.length > 36 ? `${label.slice(0, 35)}.` : label;
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.3);
+    doc.setTextColor(51, 65, 85);
+    doc.text(trimmed, barX, ry + 2.5);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`${row.count} (${row.pct}%)`, x + w - 3.5, ry + 2.5, { align: 'right' });
+
+    const trackY = ry + 3.8;
+    doc.setFillColor(241, 245, 249);
+    doc.roundedRect(barX, trackY, barMaxW + 13, barH, 1, 1, 'F');
+
+    const fillW = Math.max(1.5, (row.count / maxVal) * (barMaxW + 13));
+    doc.setFillColor(row.rgb[0], row.rgb[1], row.rgb[2]);
+    doc.roundedRect(barX, trackY, fillW, barH, 1, 1, 'F');
+  });
+}
+
+function drawDonutSector(
+  doc: jsPDF,
+  cx: number,
+  cy: number,
+  radius: number,
+  startAngle: number,
+  endAngle: number,
+  rgb: RgbTuple
+) {
+  const sweep = endAngle - startAngle;
+  if (sweep <= 0.001) return;
+  const steps = Math.max(8, Math.ceil((sweep / (Math.PI * 2)) * 72));
+  const points: Array<[number, number]> = [];
+  let prevX = cx;
+  let prevY = cy;
+
+  const firstX = cx + Math.cos(startAngle) * radius;
+  const firstY = cy + Math.sin(startAngle) * radius;
+  points.push([firstX - prevX, firstY - prevY]);
+  prevX = firstX;
+  prevY = firstY;
+
+  for (let i = 1; i <= steps; i++) {
+    const angle = startAngle + (sweep * i) / steps;
+    const nx = cx + Math.cos(angle) * radius;
+    const ny = cy + Math.sin(angle) * radius;
+    points.push([nx - prevX, ny - prevY]);
+    prevX = nx;
+    prevY = ny;
+  }
+
+  doc.setFillColor(rgb[0], rgb[1], rgb[2]);
+  doc.setDrawColor(255, 255, 255);
+  doc.setLineWidth(0.5);
+  doc.lines(points, cx, cy, [1, 1], 'FD', true);
+}
+
+function drawFinalizationDonutChart(
+  doc: jsPDF,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  analytics: ReportPrintAnalytics
+) {
+  const slices = analytics.finalizationData;
+  if (slices.length === 0) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8.5);
+    doc.setTextColor(100, 116, 139);
+    doc.text('Nenhum motivo de finalização registrado.', x + w / 2, y + h / 2, {
+      align: 'center',
+    });
+    return;
+  }
+
+  const total = slices.reduce((acc, s) => acc + s.value, 0) || 1;
+  const outerR = Math.min(23, h * 0.25);
+  const innerR = outerR * 0.54;
+  const cx = x + w / 2;
+  const cy = y + outerR + 6;
+
+  let currentAngle = -Math.PI / 2;
+  slices.forEach((slice) => {
+    const sweep = (slice.value / total) * Math.PI * 2;
+    drawDonutSector(doc, cx, cy, outerR, currentAngle, currentAngle + sweep, slice.rgb);
+    currentAngle += sweep;
+  });
+
+  // White inner cutout for crisp donut appearance
+  doc.setFillColor(255, 255, 255);
+  doc.circle(cx, cy, innerR, 'F');
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(11);
+  doc.setTextColor(15, 23, 42);
+  doc.text(String(total), cx, cy + 1.2, { align: 'center' });
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(5.8);
+  doc.setTextColor(100, 116, 139);
+  doc.text('CHAMADOS', cx, cy + 4.8, { align: 'center' });
+
+  // Structured color-coded legend beneath the donut
+  let ly = cy + outerR + 6.5;
+  const lineStep = Math.min(6.4, (y + h - ly - 2) / Math.max(slices.length, 1));
+  slices.forEach((slice) => {
+    doc.setFillColor(slice.rgb[0], slice.rgb[1], slice.rgb[2]);
+    doc.roundedRect(x + 3.5, ly - 2.3, 2.6, 2.6, 0.4, 0.4, 'F');
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.2);
+    doc.setTextColor(30, 41, 59);
+    const clean = sanitizePdfText(slice.label);
+    const trimmed = clean.length > 34 ? `${clean.slice(0, 33)}.` : clean;
+    doc.text(trimmed, x + 7.4, ly - 0.1);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.3);
+    doc.setTextColor(slice.rgb[0], slice.rgb[1], slice.rgb[2]);
+    doc.text(`${slice.value} (${slice.pct}%)`, x + w - 3.5, ly - 0.1, { align: 'right' });
+
+    ly += lineStep;
+  });
+}
+
+function drawHourlyColumnChart(
+  doc: jsPDF,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  analytics: ReportPrintAnalytics
+) {
+  const { buckets, maxHourVal } = analytics.hourlyDistribution;
+  const padLeft = 9;
+  const padRight = 3.5;
+  const padTop = 9;
+  const padBottom = 14;
+  const plotX = x + padLeft;
+  const plotY = y + padTop;
+  const plotW = w - padLeft - padRight;
+  const plotH = h - padTop - padBottom;
+
+  const yTicks = Math.min(4, Math.max(2, maxHourVal));
+  const yMax = Math.ceil(maxHourVal / yTicks) * yTicks;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.2);
+  for (let i = 0; i <= yTicks; i++) {
+    const val = Math.round((yMax * i) / yTicks);
+    const gy = plotY + plotH - (plotH * i) / yTicks;
+    doc.setDrawColor(i === 0 ? 148 : 226, i === 0 ? 163 : 232, i === 0 ? 184 : 240);
+    doc.setLineWidth(i === 0 ? 0.3 : 0.18);
+    doc.line(plotX, gy, plotX + plotW, gy);
+    doc.setTextColor(100, 116, 139);
+    doc.text(String(val), plotX - 1.8, gy + 1.5, { align: 'right' });
+  }
+
+  const slotW = plotW / 24;
+  const barW = Math.max(1.8, slotW * 0.66);
+  const baseY = plotY + plotH;
+
+  buckets.forEach((b, idx) => {
+    const cx = plotX + slotW * idx + slotW / 2;
+    const bx = cx - barW / 2;
+    const isPeak = b.total > 0 && b.total >= maxHourVal * 0.8;
+
+    if (b.total > 0) {
+      const barH = Math.max(1.2, (b.total / yMax) * plotH);
+      if (isPeak) {
+        doc.setFillColor(239, 68, 68);
+      } else {
+        doc.setFillColor(59, 130, 246);
+      }
+      doc.rect(bx, baseY - barH, barW, barH, 'F');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(5.4);
+      doc.setTextColor(isPeak ? 185 : 51, isPeak ? 28 : 65, isPeak ? 28 : 85);
+      doc.text(String(b.total), cx, baseY - barH - 1.2, { align: 'center' });
+    } else {
+      doc.setFillColor(226, 232, 240);
+      doc.rect(bx, baseY - 0.6, barW, 0.6, 'F');
+    }
+
+    // Show every 2nd hour label cleanly to avoid crowding (00h, 02h, ..., 22h) + 23h
+    if (idx % 2 === 0 || idx === 23) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(5.5);
+      doc.setTextColor(100, 116, 139);
+      doc.text(String(idx).padStart(2, '0'), cx, baseY + 3.8, { align: 'center' });
+    }
+  });
+
+  // Compact footer legend
+  const legY = y + h - 3.5;
+  doc.setFillColor(239, 68, 68);
+  doc.rect(plotX, legY - 2.1, 2.8, 2.1, 'F');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6);
+  doc.setTextColor(71, 85, 105);
+  doc.text('Faixa de Pico (>=80%)', plotX + 3.8, legY);
+
+  doc.setFillColor(59, 130, 246);
+  doc.rect(plotX + 34, legY - 2.1, 2.8, 2.1, 'F');
+  doc.text('Demais Horários (00h–23h)', plotX + 37.8, legY);
+}
+
+function drawWeekdayColumnChart(
+  doc: jsPDF,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  analytics: ReportPrintAnalytics
+) {
+  const { counts, maxDayVal } = analytics.weekdayDistribution;
+  const padLeft = 9;
+  const padRight = 3.5;
+  const padTop = 9;
+  const padBottom = 14;
+  const plotX = x + padLeft;
+  const plotY = y + padTop;
+  const plotW = w - padLeft - padRight;
+  const plotH = h - padTop - padBottom;
+
+  const yTicks = Math.min(4, Math.max(2, maxDayVal));
+  const yMax = Math.ceil(maxDayVal / yTicks) * yTicks;
+
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(6.2);
+  for (let i = 0; i <= yTicks; i++) {
+    const val = Math.round((yMax * i) / yTicks);
+    const gy = plotY + plotH - (plotH * i) / yTicks;
+    doc.setDrawColor(i === 0 ? 148 : 226, i === 0 ? 163 : 232, i === 0 ? 184 : 240);
+    doc.setLineWidth(i === 0 ? 0.3 : 0.18);
+    doc.line(plotX, gy, plotX + plotW, gy);
+    doc.setTextColor(100, 116, 139);
+    doc.text(String(val), plotX - 1.8, gy + 1.5, { align: 'right' });
+  }
+
+  const slotW = plotW / counts.length;
+  const barW = Math.min(6.4, slotW * 0.62);
+  const baseY = plotY + plotH;
+
+  counts.forEach((d, idx) => {
+    const cx = plotX + slotW * idx + slotW / 2;
+    const bx = cx - barW / 2;
+    const isPeak = d.total > 0 && d.total === maxDayVal;
+    const rgb = isPeak
+      ? ([139, 92, 246] as RgbTuple)
+      : ANALYTICS_PALETTE_RGB[idx % ANALYTICS_PALETTE_RGB.length];
+
+    if (d.total > 0) {
+      const barH = Math.max(1.2, (d.total / yMax) * plotH);
+      doc.setFillColor(rgb[0], rgb[1], rgb[2]);
+      doc.rect(bx, baseY - barH, barW, barH, 'F');
+
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.5);
+      doc.setTextColor(15, 23, 42);
+      doc.text(String(d.total), cx, baseY - barH - 1.5, { align: 'center' });
+    } else {
+      doc.setFillColor(226, 232, 240);
+      doc.rect(bx, baseY - 0.6, barW, 0.6, 'F');
+    }
+
+    doc.setFont('helvetica', isPeak ? 'bold' : 'normal');
+    doc.setFontSize(6.2);
+    doc.setTextColor(isPeak ? 109 : 71, isPeak ? 40 : 85, isPeak ? 217 : 105);
+    doc.text(sanitizePdfText(d.day), cx, baseY + 4.2, { align: 'center' });
+  });
+
+  if (analytics.weekdayDistribution.peakDayLabel) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6);
+    doc.setTextColor(100, 116, 139);
+    doc.text(
+      `Maior concentração: ${sanitizePdfText(analytics.weekdayDistribution.peakDayLabel)} (${maxDayVal} ocorrências)`,
+      x + w / 2,
+      y + h - 3.5,
+      { align: 'center' }
+    );
+  }
+}
+
 export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
   blob: Blob;
   fileName: string;
 } {
   const { report, items, top10Neighborhoods, enabledTypes, chartMode, staticMapDataUrl } = options;
+  const analytics =
+    options.analytics ?? computeReportPrintAnalytics(items.map((item) => item.incident));
 
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -616,73 +980,268 @@ export function generatePriorityCrimePdf(options: GeneratePriorityPdfOptions): {
     chartMode
   );
 
-  // ================= PAGE 2+: DETAILED NOMINAL TABLE =================
+  // ================= PAGE 2: OPERATIONAL & TEMPORAL ANALYTICS =================
+  doc.addPage('a4', 'portrait');
+
+  let p2Y = margin;
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Análise de Tipologias, Finalizações e Sazonalidade', margin, p2Y + 3.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7.3);
+  doc.setTextColor(100, 116, 139);
+  doc.text(
+    `${sanitizePdfText(report.title)} · Base: ${analytics.totalIncidents} ocorrências finalizadas`,
+    margin,
+    p2Y + 7.8
+  );
+  doc.setDrawColor(226, 232, 240);
+  doc.setLineWidth(0.35);
+  doc.line(margin, p2Y + 10, pageW - margin, p2Y + 10);
+  p2Y += 13;
+
+  const colGap = 4;
+
+  // Row 1 on Page 2: Section 3 (Natureza) + Section 4 (Motivos de Finalização)
+  const row1H = 114;
+  const sec3W = 96;
+  const sec4W = contentW - sec3W - colGap;
+
+  const sec3BodyY = drawCardFrame(
+    doc,
+    margin,
+    p2Y,
+    sec3W,
+    row1H,
+    '3. Natureza (Tipologia Criminal)',
+    `Top 8 naturezas finais confirmadas (${analytics.totalIncidents} ocorrências)`
+  );
+  drawNatureHorizontalChart(
+    doc,
+    margin,
+    sec3BodyY,
+    sec3W,
+    row1H - (sec3BodyY - p2Y),
+    analytics
+  );
+
+  const sec4X = margin + sec3W + colGap;
+  const sec4BodyY = drawCardFrame(
+    doc,
+    sec4X,
+    p2Y,
+    sec4W,
+    row1H,
+    '4. Motivos de Finalização dos Chamados',
+    'Proporção de encerramentos no período'
+  );
+  drawFinalizationDonutChart(
+    doc,
+    sec4X,
+    sec4BodyY,
+    sec4W,
+    row1H - (sec4BodyY - p2Y),
+    analytics
+  );
+
+  p2Y += row1H + 5;
+
+  // Row 2 on Page 2: Section 5 (Horários 00h–23h) + Section 6 (Dia da Semana)
+  const row2H = pageH - p2Y - 14;
+  const sec5W = 110;
+  const sec6W = contentW - sec5W - colGap;
+
+  const sec5BodyY = drawCardFrame(
+    doc,
+    margin,
+    p2Y,
+    sec5W,
+    row2H,
+    '5. Horários de Maior Incidência (00h–23h)',
+    analytics.hourlyDistribution.peakHourLabel
+      ? `Distribuição horária · Pico: ${analytics.hourlyDistribution.peakHourLabel} (${analytics.hourlyDistribution.maxHourVal} ocorrências)`
+      : 'Distribuição horária das ocorrências finalizadas'
+  );
+  drawHourlyColumnChart(
+    doc,
+    margin,
+    sec5BodyY,
+    sec5W,
+    row2H - (sec5BodyY - p2Y),
+    analytics
+  );
+
+  const sec6X = margin + sec5W + colGap;
+  const sec6BodyY = drawCardFrame(
+    doc,
+    sec6X,
+    p2Y,
+    sec6W,
+    row2H,
+    '6. Distribuição por Dia da Semana',
+    'Acionamentos por dia (DOM–SÁB)'
+  );
+  drawWeekdayColumnChart(
+    doc,
+    sec6X,
+    sec6BodyY,
+    sec6W,
+    row2H - (sec6BodyY - p2Y),
+    analytics
+  );
+
+  // ================= PAGE 3: SECTION 7 — MATRIZ MANCHA TEMPORAL × BATALHÃO =================
   doc.addPage('a4', 'portrait');
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10.5);
   doc.setTextColor(15, 23, 42);
-  doc.text(
-    `3. Relação Nominal das Ocorrências Prioritárias (${items.length})`,
-    margin,
-    margin + 4
-  );
+  doc.text('7. Matriz Mancha Temporal × Batalhão', margin, margin + 4);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(100, 116, 139);
   doc.text(
-    `${sanitizePdfText(report.title)} · Recorte: ${activeLabels}`,
+    `${sanitizePdfText(report.title)} · Concentração de ocorrências finalizadas por batalhão (RA) e turno do dia`,
     margin,
     margin + 8.5
   );
 
+  const matrixRows = analytics.temporalMatrix.rows;
+  const maxMatrixCell = analytics.temporalMatrix.maxCell || 1;
+  const totals = analytics.temporalMatrix.totals;
+
   autoTable(doc, {
-    startY: margin + 12,
-    margin: { left: margin, right: margin, bottom: 16 },
-    head: [['Tipo', 'Protocolo / Data', 'Natureza', 'Bairro', 'Endereço', 'Batalhão']],
-    body: items.map(({ incident, crimeType, neighborhood, address }) => [
-      PRIORITY_CRIME_META[crimeType].label,
-      `${sanitizePdfText(incident.protocol)}\n${sanitizePdfText(incident.triggeredAt)}`,
-      sanitizePdfText(incident.finalNature ?? 'Não classificada'),
-      sanitizePdfText(neighborhood),
-      sanitizePdfText(address ?? incident.address),
-      sanitizePdfText(incident.battalion),
-    ]),
+    startY: margin + 12.5,
+    margin: { left: margin, right: margin, bottom: 18 },
+    head: [
+      [
+        'Batalhão (RA)',
+        ...PRINT_TIME_SLOTS.map((slot) => `${slot.label}\n${slot.range}`),
+        'Total',
+      ],
+    ],
+    body:
+      matrixRows.length > 0
+        ? matrixRows.map((row) => [
+            sanitizePdfText(row.battalion),
+            String(row.madrugada),
+            String(row.manha),
+            String(row.tarde),
+            String(row.noite),
+            String(row.total),
+          ])
+        : [['Sem registros no período', '0', '0', '0', '0', '0']],
+    foot: [
+      [
+        'Total Geral',
+        String(totals.madrugada),
+        String(totals.manha),
+        String(totals.tarde),
+        String(totals.noite),
+        String(totals.total),
+      ],
+    ],
     styles: {
       font: 'helvetica',
-      fontSize: 7.2,
-      cellPadding: 2.2,
+      fontSize: 8,
+      cellPadding: 3,
       textColor: [30, 41, 59],
       lineColor: [226, 232, 240],
-      lineWidth: 0.2,
+      lineWidth: 0.25,
       valign: 'middle',
     },
     headStyles: {
       fillColor: [15, 23, 42],
       textColor: [255, 255, 255],
       fontStyle: 'bold',
-      fontSize: 7.2,
+      fontSize: 7.5,
+      halign: 'center',
     },
-    alternateRowStyles: {
-      fillColor: [248, 250, 252],
+    footStyles: {
+      fillColor: [241, 245, 249],
+      textColor: [15, 23, 42],
+      fontStyle: 'bold',
+      fontSize: 8,
+      halign: 'center',
     },
     columnStyles: {
-      0: { cellWidth: 22, fontStyle: 'bold' },
-      1: { cellWidth: 37 },
-      2: { cellWidth: 32 },
-      3: { cellWidth: 24 },
-      4: { cellWidth: 53 },
-      5: { cellWidth: 18, halign: 'right' },
+      0: { cellWidth: 58, halign: 'left', fontStyle: 'bold' },
+      1: { cellWidth: 26, halign: 'center' },
+      2: { cellWidth: 26, halign: 'center' },
+      3: { cellWidth: 26, halign: 'center' },
+      4: { cellWidth: 26, halign: 'center' },
+      5: { cellWidth: 24, halign: 'right', fontStyle: 'bold' },
     },
     didParseCell: (data) => {
-      if (data.section === 'body' && data.column.index === 0) {
-        const rowItem = items[data.row.index];
-        if (rowItem) {
-          data.cell.styles.textColor = CRIME_RGB[rowItem.crimeType];
+      if (data.section === 'head' && data.column.index === 0) {
+        data.cell.styles.halign = 'left';
+      }
+      if (data.section === 'head' && data.column.index === 5) {
+        data.cell.styles.halign = 'right';
+      }
+      if (data.section === 'foot' && data.column.index === 0) {
+        data.cell.styles.halign = 'left';
+      }
+      if (data.section === 'foot' && data.column.index === 5) {
+        data.cell.styles.halign = 'right';
+      }
+      if (
+        data.section === 'body' &&
+        matrixRows.length > 0 &&
+        data.column.index >= 1 &&
+        data.column.index <= 4
+      ) {
+        const val = Number(data.cell.raw) || 0;
+        const ratio = val / maxMatrixCell;
+        if (val === 0) {
+          data.cell.styles.fillColor = [248, 250, 252];
+          data.cell.styles.textColor = [148, 163, 184];
+        } else if (ratio >= 0.75) {
+          data.cell.styles.fillColor = [220, 38, 38];
+          data.cell.styles.textColor = [255, 255, 255];
+          data.cell.styles.fontStyle = 'bold';
+        } else if (ratio >= 0.45) {
+          data.cell.styles.fillColor = [251, 191, 36];
+          data.cell.styles.textColor = [15, 23, 42];
+          data.cell.styles.fontStyle = 'bold';
+        } else if (ratio >= 0.2) {
+          data.cell.styles.fillColor = [191, 219, 254];
+          data.cell.styles.textColor = [15, 23, 42];
+          data.cell.styles.fontStyle = 'bold';
+        } else {
+          data.cell.styles.fillColor = [239, 246, 255];
+          data.cell.styles.textColor = [29, 78, 216];
         }
       }
     },
   });
+
+  // Intensity scale legend right beneath the temporal matrix table
+  const afterMatrixY =
+    ((doc as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY ??
+      margin + 40) + 6;
+  if (afterMatrixY < pageH - 18) {
+    const scaleItems: Array<{ label: string; rgb: RgbTuple }> = [
+      { label: 'Sem ocorrência (0)', rgb: [248, 250, 252] },
+      { label: 'Baixa (<20%)', rgb: [239, 246, 255] },
+      { label: 'Moderada (20–44%)', rgb: [191, 219, 254] },
+      { label: 'Alta (45–74%)', rgb: [251, 191, 36] },
+      { label: 'Crítica (>=75%)', rgb: [220, 38, 38] },
+    ];
+    let sx = margin;
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(6.5);
+    scaleItems.forEach((item) => {
+      doc.setFillColor(item.rgb[0], item.rgb[1], item.rgb[2]);
+      doc.setDrawColor(203, 213, 225);
+      doc.setLineWidth(0.2);
+      doc.rect(sx, afterMatrixY - 2.4, 3.2, 2.6, 'FD');
+      doc.setTextColor(71, 85, 105);
+      doc.text(item.label, sx + 4.3, afterMatrixY - 0.2);
+      sx += 36.5;
+    });
+  }
 
   // ================= PAGE FOOTERS ON ALL PAGES =================
   const totalPages = doc.getNumberOfPages();
