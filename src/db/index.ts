@@ -43,36 +43,75 @@ function shouldUseSsl(connectionString?: string, host?: string): boolean {
   return false;
 }
 
+function isTemplatePlaceholder(value: string): boolean {
+  return /\[(?:YOUR[^\]]*|SUA[-_ ]?SENHA|SENHA|PROJECT[-_ ]?REF)\]/i.test(value);
+}
+
 function getConnectionString(): string {
-  const raw =
-    process.env.DATABASE_URL?.trim() || process.env.SUPABASE_DB_URL?.trim() || '';
-  if (!raw || /\[YOUR|PROJECT-REF|SENHA/i.test(raw)) {
-    return '';
+  const candidates = [
+    process.env.DATABASE_URL,
+    process.env.POSTGRES_URL,
+    process.env.POSTGRES_PRISMA_URL,
+    process.env.SUPABASE_DB_URL,
+    process.env.DIRECT_URL,
+    process.env.POSTGRES_URL_NON_POOLING,
+  ];
+  for (const candidate of candidates) {
+    const raw = candidate?.trim() || '';
+    if (raw && !isTemplatePlaceholder(raw)) {
+      return raw;
+    }
   }
-  return raw;
+  return '';
+}
+
+function sanitizeConnectionStringForPg(connectionString: string, useSsl: boolean): string {
+  if (!useSsl) return connectionString;
+  try {
+    const parsed = new URL(connectionString);
+    // Avoid pg v8+ sslmode=require/verify-full overriding our explicit TLS config on Supabase poolers
+    parsed.searchParams.delete('sslmode');
+    parsed.searchParams.delete('supa');
+    return parsed.toString();
+  } catch {
+    return connectionString;
+  }
 }
 
 function hasFallbackSqlEnv(): boolean {
   return Boolean(!process.env.VERCEL && process.env.SQL_HOST && process.env.SQL_DB_NAME);
 }
 
+export function isDatabaseConfigured(): boolean {
+  return Boolean(
+    getConnectionString() ||
+      (process.env.SQL_HOST?.trim() && process.env.SQL_DB_NAME?.trim())
+  );
+}
+
 export function getDatabaseRuntimeInfo() {
   const connectionString = getConnectionString();
-  const inferredProvider: 'supabase' | 'postgres_url' | 'cloud_sql' =
-    global._postgresActiveProvider ??
-    (connectionString.includes('supabase.co') || connectionString.includes('supabase.com')
-      ? 'supabase'
-      : connectionString
-        ? 'postgres_url'
-        : 'cloud_sql');
+  const configured = isDatabaseConfigured();
+  const inferredProvider: 'supabase' | 'postgres_url' | 'cloud_sql' | 'unconfigured' =
+    !configured
+      ? 'unconfigured'
+      : global._postgresActiveProvider ??
+        (connectionString.includes('supabase.co') || connectionString.includes('supabase.com')
+          ? 'supabase'
+          : connectionString
+            ? 'postgres_url'
+            : 'cloud_sql');
 
   return {
+    configured,
     provider: inferredProvider,
     runtime: process.env.VERCEL ? 'vercel_serverless' : 'node_server',
     sslEnabled:
       inferredProvider === 'cloud_sql'
         ? shouldUseSsl(undefined, process.env.SQL_HOST)
-        : shouldUseSsl(connectionString || undefined, process.env.SQL_HOST),
+        : inferredProvider === 'unconfigured'
+          ? false
+          : shouldUseSsl(connectionString || undefined, process.env.SQL_HOST),
   };
 }
 
@@ -122,13 +161,12 @@ export const createPool = (): Pool => {
     const connectionString = getConnectionString();
     const isServerless = Boolean(process.env.VERCEL);
     const canFallback = Boolean(connectionString && hasFallbackSqlEnv());
+    const useSsl = shouldUseSsl(connectionString || undefined, process.env.SQL_HOST);
 
     const primaryConfig: PoolConfig = connectionString
       ? {
-          connectionString,
-          ssl: shouldUseSsl(connectionString)
-            ? { rejectUnauthorized: false }
-            : undefined,
+          connectionString: sanitizeConnectionStringForPg(connectionString, useSsl),
+          ssl: useSsl ? { rejectUnauthorized: false } : undefined,
           max: isServerless ? 3 : 10,
           idleTimeoutMillis: isServerless ? 10000 : 30000,
           connectionTimeoutMillis: canFallback ? 4000 : 15000,

@@ -1,17 +1,20 @@
 import crypto from 'node:crypto';
-import os from 'node:os';
 import { VerifiedAuthIdentity } from './supabase-server.ts';
 
 const SERVER_JWT_AUD = 'ciosp-server';
 const SERVER_JWT_TTL_SECONDS = 60 * 60 * 12; // 12 hours
+const EPHEMERAL_FALLBACK_SEED = crypto.randomBytes(32).toString('hex');
 
 function getServerSigningKey(): Buffer {
   const seed =
     process.env.AUTH_JWT_SECRET?.trim() ||
     process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    process.env.SUPABASE_SECRET_KEY?.trim() ||
     process.env.SQL_PASSWORD?.trim() ||
     process.env.DATABASE_URL?.trim() ||
-    `ciosp-pulse-ephemeral-${os.hostname()}`;
+    process.env.POSTGRES_URL?.trim() ||
+    process.env.DIRECT_URL?.trim() ||
+    EPHEMERAL_FALLBACK_SEED;
   return crypto.createHash('sha256').update(`ciosp-jwt-v1:${seed}`).digest();
 }
 

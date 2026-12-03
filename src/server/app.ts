@@ -18,7 +18,7 @@ import {
   clearLoginFailures,
   recordLoginFailure,
 } from '../middleware/rateLimit.ts';
-import { getDatabaseRuntimeInfo } from '../db/index.ts';
+import { getDatabaseRuntimeInfo, isDatabaseConfigured, pool } from '../db/index.ts';
 import { isPostgisAvailable, queryIncidentsWithinRadius } from '../db/spatial.ts';
 import {
   checkCpfAvailable,
@@ -312,10 +312,23 @@ export function createApiApp() {
   // Health & Public CPF Auth Endpoints (rate-limited, zero enumeration)
   // =========================================================================
   app.get('/api/health', async (_req, res) => {
-    const postgis = await isPostgisAvailable();
+    const database = getDatabaseRuntimeInfo();
+    let databaseConnected = false;
+    if (database.configured) {
+      try {
+        await pool.query('SELECT 1');
+        databaseConnected = true;
+      } catch {
+        databaseConnected = false;
+      }
+    }
+    const postgis = databaseConnected ? await isPostgisAvailable() : false;
     res.json({
       ok: true,
-      database: getDatabaseRuntimeInfo(),
+      database: {
+        ...database,
+        connected: databaseConnected,
+      },
       spatialEngine: postgis ? 'postgis' : 'haversine',
       mapStack: 'leaflet+openstreetmap',
       authProvider: 'supabase',
@@ -326,7 +339,7 @@ export function createApiApp() {
   });
 
   // Ensure initial master administrator account exists in non-test environments
-  if (process.env.NODE_ENV !== 'test') {
+  if (process.env.NODE_ENV !== 'test' && isDatabaseConfigured()) {
     void ensureMasterAdminProfile();
   }
 
@@ -345,6 +358,14 @@ export function createApiApp() {
         error:
           'Muitas tentativas de autenticação. Aguarde alguns minutos antes de tentar novamente.',
         retryAfterSeconds: rateStatus.retryAfterSeconds,
+      });
+    }
+
+    if (!isDatabaseConfigured()) {
+      return res.status(503).json({
+        error:
+          'Banco de dados não configurado no servidor. Configure DATABASE_URL (Supabase) nas variáveis de ambiente da Vercel e realize um novo deploy.',
+        code: 'DATABASE_NOT_CONFIGURED',
       });
     }
 
@@ -436,10 +457,27 @@ export function createApiApp() {
       });
     } catch (error: unknown) {
       console.error('CPF login error:', error);
-      const message =
-        error instanceof Error && error.message.includes('não configurado')
-          ? error.message
-          : 'Erro ao autenticar. Tente novamente.';
+      const errObj = error as { code?: string; cause?: { code?: string }; message?: string };
+      const pgCode = errObj?.code || errObj?.cause?.code || '';
+      const rawMsg = error instanceof Error ? error.message : '';
+
+      let message = 'Erro ao autenticar. Tente novamente.';
+      if (rawMsg.includes('não configurado')) {
+        message = rawMsg;
+      } else if (pgCode === '42P01' || pgCode === '42703') {
+        message =
+          'Estrutura de autenticação ausente no banco de dados. Execute supabase/schema.sql no SQL Editor do Supabase.';
+      } else if (
+        ['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', '28P01', '28000', 'XX000', 'SELF_SIGNED_CERT_IN_CHAIN'].includes(
+          pgCode
+        ) ||
+        /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|password authentication failed|Tenant or user not found|certificate/i.test(
+          rawMsg
+        )
+      ) {
+        message =
+          'Não foi possível conectar ao banco de dados PostgreSQL/Supabase. Verifique DATABASE_URL e as variáveis de ambiente na Vercel.';
+      }
       return res.status(503).json({ error: message });
     }
   });

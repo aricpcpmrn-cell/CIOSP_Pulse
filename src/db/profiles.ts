@@ -182,6 +182,12 @@ export async function ensureAuthTablesExist(): Promise<void> {
         notes text,
         migrated_at timestamptz NOT NULL DEFAULT now()
       );
+
+      CREATE TABLE IF NOT EXISTS public.auth_local_credentials (
+        profile_id uuid PRIMARY KEY,
+        password_hash text NOT NULL,
+        updated_at timestamptz NOT NULL DEFAULT now()
+      );
     `);
     authTablesChecked = true;
   } catch (err) {
