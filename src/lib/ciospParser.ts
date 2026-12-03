@@ -1,4 +1,15 @@
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
+
+// Pre-register the legacy worker handler on globalThis so pdfjs-dist runs its
+// fake worker directly in-process without dynamically importing workerSrc
+// (which fails on Vercel Serverless when NFT cannot trace dynamic import()).
+const globalWithPdfWorker = globalThis as typeof globalThis & {
+  pdfjsWorker?: typeof pdfjsWorker;
+};
+if (!globalWithPdfWorker.pdfjsWorker) {
+  globalWithPdfWorker.pdfjsWorker = pdfjsWorker;
+}
 
 export interface ParsedIncident {
   sequenceNumber: number;
@@ -175,47 +186,51 @@ async function extractLinesFromPdf(buffer: Buffer): Promise<{ pages: string[][];
   const pdf = await loadingTask.promise;
   const pages: string[][] = [];
 
-  for (let p = 1; p <= pdf.numPages; p++) {
-    const page = await pdf.getPage(p);
-    const textContent = await page.getTextContent();
-    const positioned: TextItemWithPos[] = [];
+  try {
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const textContent = await page.getTextContent();
+      const positioned: TextItemWithPos[] = [];
 
-    for (const item of textContent.items) {
-      if ('str' in item && item.str.trim().length > 0) {
-        const tx = item.transform;
-        positioned.push({
-          str: item.str,
-          x: tx[4],
-          y: tx[5],
-        });
+      for (const item of textContent.items) {
+        if ('str' in item && item.str.trim().length > 0) {
+          const tx = item.transform;
+          positioned.push({
+            str: item.str,
+            x: tx[4],
+            y: tx[5],
+          });
+        }
       }
+
+      // Group items into visual rows by Y coordinate (top to bottom)
+      positioned.sort((a, b) => {
+        if (Math.abs(b.y - a.y) > 2.5) return b.y - a.y;
+        return a.x - b.x;
+      });
+
+      const rows: TextItemWithPos[][] = [];
+      for (const item of positioned) {
+        const lastRow = rows[rows.length - 1];
+        if (!lastRow || Math.abs(lastRow[0].y - item.y) > 2.8) {
+          rows.push([item]);
+        } else {
+          lastRow.push(item);
+        }
+      }
+
+      const lines = rows.map((row) => {
+        row.sort((a, b) => a.x - b.x);
+        return normalizeWhitespace(row.map((r) => r.str).join(' '));
+      });
+
+      pages.push(lines);
     }
 
-    // Group items into visual rows by Y coordinate (top to bottom)
-    positioned.sort((a, b) => {
-      if (Math.abs(b.y - a.y) > 2.5) return b.y - a.y;
-      return a.x - b.x;
-    });
-
-    const rows: TextItemWithPos[][] = [];
-    for (const item of positioned) {
-      const lastRow = rows[rows.length - 1];
-      if (!lastRow || Math.abs(lastRow[0].y - item.y) > 2.8) {
-        rows.push([item]);
-      } else {
-        lastRow.push(item);
-      }
-    }
-
-    const lines = rows.map((row) => {
-      row.sort((a, b) => a.x - b.x);
-      return normalizeWhitespace(row.map((r) => r.str).join(' '));
-    });
-
-    pages.push(lines);
+    return { pages, totalPages: pdf.numPages };
+  } finally {
+    await loadingTask.destroy().catch(() => undefined);
   }
-
-  return { pages, totalPages: pdf.numPages };
 }
 
 function parseSummaryStatistics(summaryLines: string[]): {

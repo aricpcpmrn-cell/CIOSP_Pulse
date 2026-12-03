@@ -19,6 +19,7 @@
     "src/db",
     "src/middleware",
     "src/lib/ciospParser.ts",
+    "src/lib/pdfjs-worker.d.ts",
     "src/lib/spreadsheetParser.ts",
     "src/lib/openrouter.ts",
     "src/lib/supabase-server.ts",
