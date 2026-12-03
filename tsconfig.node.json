@@ -19,6 +19,8 @@
     "src/db",
     "src/middleware",
     "src/lib/ciospParser.ts",
+    "src/lib/crimeReportUtils.ts",
+    "src/lib/dateFilter.ts",
     "src/lib/incidentFilter.ts",
     "src/lib/pdfjs-worker.d.ts",
     "src/lib/spreadsheetParser.ts",

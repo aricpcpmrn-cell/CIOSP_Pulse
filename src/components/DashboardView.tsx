@@ -34,7 +34,6 @@ interface DashboardViewProps {
   aiConfig: AiConfigInfo | null;
   canEdit?: boolean;
   canDelete?: boolean;
-  onSelectReport: (id: number) => void;
   onReanalyze: (id: number) => Promise<void>;
   onDeleteReport: (id: number) => Promise<void>;
   onOpenIncident: (incident: ReportIncident) => void;
@@ -60,7 +59,6 @@ export function DashboardView({
   aiConfig,
   canEdit = true,
   canDelete = true,
-  onSelectReport,
   onReanalyze,
   onDeleteReport,
   onOpenIncident,
@@ -166,32 +164,22 @@ export function DashboardView({
     if (found) onOpenIncident(found);
   };
 
+  const isConsolidated = report.id === 0;
+
   return (
     <div className="space-y-6">
       {/* Report Context Strip */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-[#E2E8F0]">
         <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-3">
-            {reports.length > 1 ? (
-              <select
-                value={report.id}
-                onChange={(e) => {
-                  setConfirmDelete(false);
-                  onSelectReport(Number(e.target.value));
-                }}
-                aria-label="Selecionar relatório"
-                className="font-display text-lg font-semibold text-[#0F172A] bg-white border border-[#CBD5E1] rounded-lg px-3 py-1.5 focus:outline-none focus:border-[#1D4ED8]"
-              >
-                {reports.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.title} ({r.totalCalls} chamados)
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <h2 className="font-display text-xl font-semibold text-[#0F172A]">
-                {report.title}
-              </h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 className="font-display text-xl font-semibold text-[#0F172A]">
+              {report.title}
+            </h2>
+            {isConsolidated && (
+              <span className="inline-flex items-center rounded-md border border-blue-200 bg-[#EFF6FF] px-2 py-0.5 text-[11px] font-medium text-[#1D4ED8]">
+                Soma acumulada ({reports.length}{' '}
+                {reports.length === 1 ? 'relatório' : 'relatórios'})
+              </span>
             )}
           </div>
           <p className="text-xs text-[#64748B] font-mono tabular-nums">
@@ -201,11 +189,11 @@ export function DashboardView({
             {' · '}
             {report.totalPages} págs
             {report.ccoName ? ` · ${report.ccoName}` : ''}
-            {report.issuedBy ? ` · Emitido por ${report.issuedBy}` : ''}
+            {!isConsolidated && report.issuedBy ? ` · Emitido por ${report.issuedBy}` : ''}
           </p>
         </div>
 
-        {(canEdit || canDelete) && (
+        {!isConsolidated && (canEdit || canDelete) && (
           <div className="flex items-center gap-2 shrink-0">
             {canEdit && (
               <button

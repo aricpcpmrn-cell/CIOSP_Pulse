@@ -1,15 +1,18 @@
 import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
+  Calendar,
   Database,
   FileSearch,
   FileUp,
   Flame,
   KeyRound,
+  Layers,
   Loader2,
   LogOut,
   Menu,
   Printer,
+  RotateCcw,
   Shield,
   Sparkles,
   Users,
@@ -25,6 +28,11 @@ import {
 import { LoginScreen } from './components/LoginScreen.tsx';
 import { FirstLoginPasswordScreen } from './components/FirstLoginPasswordScreen.tsx';
 import { formatCpf, isInternalCpfEmail } from './lib/cpf.ts';
+import {
+  filterReportDetailByDateRange,
+  formatDateKeyBr,
+  getDateBoundsFromIncidents,
+} from './lib/dateFilter.ts';
 
 const UploadReportModal = lazy(() =>
   import('./components/UploadReportModal.tsx').then((m) => ({
@@ -111,9 +119,11 @@ export default function App() {
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
 
   const [reports, setReports] = useState<PoliceReportSummary[]>([]);
-  const [, setActiveReportId] = useState<number | null>(null);
+  const [selectedScope, setSelectedScope] = useState<'consolidated' | number>('consolidated');
   const [activeReportDetail, setActiveReportDetail] = useState<ReportDetail | null>(null);
   const [selectedIncidentId, setSelectedIncidentId] = useState<number | null>(null);
+  const [startDate, setStartDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
 
   const [initialLoading, setInitialLoading] = useState(false);
   const [reportLoading, setReportLoading] = useState(false);
@@ -139,13 +149,17 @@ export default function App() {
     }, 4500);
   }, []);
 
-  const loadReportDetail = useCallback(
-    async (id: number) => {
+  const loadScopeDetail = useCallback(
+    async (scope: 'consolidated' | number) => {
       setReportLoading(true);
       try {
-        const detail = await api.getReport(id, getToken);
+        const detail =
+          scope === 'consolidated'
+            ? await api.getConsolidatedReport(getToken)
+            : await api.getReport(scope, getToken);
         setActiveReportDetail(detail);
-        setActiveReportId(id);
+        setSelectedScope(scope);
+        setSelectedIncidentId(null);
       } catch (err: unknown) {
         showToast(
           'error',
@@ -158,12 +172,14 @@ export default function App() {
     [getToken, showToast]
   );
 
-  // Initial authenticated bootstrap
+  // Initial authenticated bootstrap — defaults to Consolidated Base summing all imported reports
   useEffect(() => {
     if (!user || !profile || isPasswordRecovery || mustChangePassword) {
       setReports([]);
-      setActiveReportId(null);
+      setSelectedScope('consolidated');
       setActiveReportDetail(null);
+      setStartDate('');
+      setEndDate('');
       return;
     }
 
@@ -177,10 +193,11 @@ export default function App() {
         setReports(reportsRes.reports);
 
         if (reportsRes.reports.length > 0) {
-          const firstId = reportsRes.reports[0].id;
-          setActiveReportId(firstId);
-          const detail = await api.getReport(firstId, getToken);
-          if (!cancelled) setActiveReportDetail(detail);
+          setSelectedScope('consolidated');
+          const consolidated = await api.getConsolidatedReport(getToken);
+          if (!cancelled) setActiveReportDetail(consolidated);
+        } else {
+          setActiveReportDetail(null);
         }
       })
       .catch((err: unknown) => {
@@ -200,15 +217,38 @@ export default function App() {
     };
   }, [user, profile, isPasswordRecovery, mustChangePassword, getToken, showToast]);
 
+  const dateRangeBounds = useMemo(
+    () =>
+      activeReportDetail
+        ? getDateBoundsFromIncidents(activeReportDetail.incidents)
+        : { minDateKey: null, maxDateKey: null },
+    [activeReportDetail]
+  );
+
+  const hasActiveDateFilter = Boolean(startDate || endDate);
+
+  const filteredReportDetail = useMemo(
+    () =>
+      activeReportDetail
+        ? filterReportDetailByDateRange(activeReportDetail, startDate, endDate)
+        : null,
+    [activeReportDetail, startDate, endDate]
+  );
+
   const handleUploadFile = async (file: File, allowExternalAi: boolean) => {
     const created = await api.uploadReport(file, getToken, allowExternalAi);
-    setReports((prev) => [created.report, ...prev]);
-    setActiveReportId(created.report.id);
-    setActiveReportDetail(created);
+    const [reportsRes, consolidated] = await Promise.all([
+      api.listReports(getToken),
+      api.getConsolidatedReport(getToken),
+    ]);
+    setReports(reportsRes.reports);
+    setSelectedScope('consolidated');
+    setActiveReportDetail(consolidated);
+    setSelectedIncidentId(null);
     setActiveTab('dashboard');
     showToast(
       'success',
-      `Relatório analisado: ${created.incidents.length} ocorrências extraídas e salvas.`
+      `Relatório importado (${created.incidents.length} ocorrências finalizadas) e somado à base consolidada (${consolidated.incidents.length} no total).`
     );
   };
 
@@ -216,13 +256,18 @@ export default function App() {
     setSampleImporting(true);
     try {
       const created = await api.importSampleReport(getToken, allowExternalAi);
-      setReports((prev) => [created.report, ...prev]);
-      setActiveReportId(created.report.id);
-      setActiveReportDetail(created);
+      const [reportsRes, consolidated] = await Promise.all([
+        api.listReports(getToken),
+        api.getConsolidatedReport(getToken),
+      ]);
+      setReports(reportsRes.reports);
+      setSelectedScope('consolidated');
+      setActiveReportDetail(consolidated);
+      setSelectedIncidentId(null);
       setActiveTab('dashboard');
       showToast(
         'success',
-        `Relatório modelo CIOSP Natal importado (${created.incidents.length} ocorrências).`
+        `Relatório modelo importado (${created.incidents.length} ocorrências) e somado à base consolidada (${consolidated.incidents.length} no total).`
       );
     } catch (err: unknown) {
       showToast(
@@ -258,12 +303,14 @@ export default function App() {
       const remaining = reports.filter((r) => r.id !== id);
       setReports(remaining);
       if (remaining.length > 0) {
-        await loadReportDetail(remaining[0].id);
+        await loadScopeDetail('consolidated');
       } else {
-        setActiveReportId(null);
+        setSelectedScope('consolidated');
         setActiveReportDetail(null);
+        setStartDate('');
+        setEndDate('');
       }
-      showToast('success', 'Relatório removido da base de dados.');
+      showToast('success', 'Relatório removido e base consolidada recalculada.');
     } catch (err: unknown) {
       showToast('error', err instanceof Error ? err.message : 'Falha ao excluir relatório.');
     }
@@ -338,9 +385,9 @@ export default function App() {
                   <Icon className="w-4 h-4 shrink-0" />
                   <span className="truncate">{item.label}</span>
                 </span>
-                {item.id === 'ocorrencias' && activeReportDetail && (
+                {item.id === 'ocorrencias' && filteredReportDetail && (
                   <span className="font-mono text-xs tabular-nums text-[#64748B]">
-                    {activeReportDetail.incidents.length}
+                    {filteredReportDetail.incidents.length}
                   </span>
                 )}
               </button>
@@ -542,7 +589,7 @@ export default function App() {
                 <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
                 Carregando relatórios salvos...
               </div>
-            ) : !activeReportDetail || reportLoading ? (
+            ) : !filteredReportDetail || reportLoading ? (
               reportLoading ? (
                 <div className="py-24 flex items-center justify-center gap-2.5 text-sm text-[#475569]">
                   <Loader2 className="w-4 h-4 animate-spin text-[#1D4ED8]" />
@@ -555,12 +602,12 @@ export default function App() {
                     <Sparkles className="w-6 h-6" />
                   </div>
                   <h2 className="font-display text-2xl font-semibold text-[#0F172A]">
-                    Nenhum relatório policial importado nesta conta
+                    Nenhum relatório policial importado na base
                   </h2>
                   <p className="mt-2.5 text-sm text-[#475569] leading-relaxed max-w-lg mx-auto">
                     {permissions.canImport
-                      ? 'Envie um Relatório de Serviço em PDF, CSV ou Excel para extrair automaticamente ocorrências, coordenadas GPS, manchas criminais PostGIS e gráficos interativos.'
-                      : 'Seu perfil atual é CONSULTA (somente leitura) e ainda não possui relatórios vinculados à sua conta.'}
+                      ? 'Envie um Relatório de Serviço em PDF, CSV ou Excel para extrair automaticamente ocorrências finalizadas com naturezas finais, manchas criminais PostGIS e gráficos interativos. Cada novo arquivo importado é somado automaticamente à base consolidada.'
+                      : 'Seu perfil atual é CONSULTA (somente leitura) e ainda não há relatórios importados na base institucional.'}
                   </p>
 
                   {permissions.canImport && (
@@ -598,41 +645,167 @@ export default function App() {
                   )}
                 </div>
               )
-            ) : activeTab === 'dashboard' ? (
-              <DashboardView
-                detail={activeReportDetail}
-                reports={reports}
-                aiConfig={aiConfig}
-                canEdit={permissions.canEdit}
-                canDelete={
-                  permissions.canDelete &&
-                  (profile.perfilAcesso === 'ADMINISTRADOR' ||
-                    activeReportDetail?.report.userId === user.dbUserId)
-                }
-                onSelectReport={loadReportDetail}
-                onReanalyze={handleReanalyze}
-                onDeleteReport={handleDeleteReport}
-                onOpenIncident={handleOpenIncidentFromDashboard}
-              />
-            ) : activeTab === 'manchas' ? (
-              <CrimeHotspotsView
-                detail={activeReportDetail}
-                onOpenIncident={handleOpenIncidentFromDashboard}
-              />
-            ) : activeTab === 'impressao' ? (
-              <PrintableReportView
-                detail={activeReportDetail}
-                canExport={permissions.canExport}
-                getToken={getToken}
-                onOpenIncident={handleOpenIncidentFromDashboard}
-              />
             ) : (
-              <IncidentsView
-                incidents={activeReportDetail.incidents}
-                vehicles={activeReportDetail.vehicles}
-                selectedIncidentId={selectedIncidentId}
-                onSelectIncident={(inc) => setSelectedIncidentId(inc ? inc.id : null)}
-              />
+              <>
+                {/* Global Scope (Consolidated / Individual) & Date Range Filter Bar */}
+                <section
+                  aria-label="Filtros de base e período"
+                  className="print:hidden mb-5 bg-white border border-[#E2E8F0] rounded-xl px-4 py-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3"
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 min-w-0">
+                    <div className="flex items-center gap-2 text-xs font-medium text-[#475569] shrink-0">
+                      <Layers className="w-4 h-4 text-[#1D4ED8]" />
+                      <span>Base:</span>
+                    </div>
+                    <select
+                      aria-label="Selecionar base de relatórios"
+                      value={selectedScope === 'consolidated' ? 'consolidated' : String(selectedScope)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        void loadScopeDetail(val === 'consolidated' ? 'consolidated' : Number(val));
+                      }}
+                      className="text-xs sm:text-sm font-medium text-[#0F172A] bg-[#F8FAFC] border border-[#CBD5E1] rounded-lg px-3 py-1.5 max-w-full sm:max-w-[380px] focus:outline-none focus:border-[#1D4ED8] focus:bg-white"
+                    >
+                      <option value="consolidated">
+                        Base Consolidada — Todos os {reports.length}{' '}
+                        {reports.length === 1 ? 'relatório' : 'relatórios'} somados
+                      </option>
+                      {reports.map((r) => (
+                        <option key={r.id} value={String(r.id)}>
+                          Individual: {r.title} ({r.totalOccurrences} ocorr.
+                          {r.periodStart ? ` · ${r.periodStart}` : ''})
+                        </option>
+                      ))}
+                    </select>
+                    {dateRangeBounds.minDateKey && dateRangeBounds.maxDateKey && (
+                      <span className="hidden 2xl:inline text-[11px] font-mono tabular-nums text-[#64748B] shrink-0">
+                        Disponível: {formatDateKeyBr(dateRangeBounds.minDateKey)} –{' '}
+                        {formatDateKeyBr(dateRangeBounds.maxDateKey)}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-2.5">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-[#475569]">
+                      <Calendar className="w-4 h-4 text-[#1D4ED8]" />
+                      <span>Data:</span>
+                    </div>
+                    <label className="flex items-center gap-1.5 text-xs text-[#64748B]">
+                      <span>De</span>
+                      <input
+                        type="date"
+                        aria-label="Data inicial"
+                        value={startDate}
+                        min={dateRangeBounds.minDateKey ?? undefined}
+                        max={endDate || dateRangeBounds.maxDateKey || undefined}
+                        onChange={(e) => setStartDate(e.target.value)}
+                        className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-mono text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
+                      />
+                    </label>
+                    <label className="flex items-center gap-1.5 text-xs text-[#64748B]">
+                      <span>Até</span>
+                      <input
+                        type="date"
+                        aria-label="Data final"
+                        value={endDate}
+                        min={startDate || dateRangeBounds.minDateKey || undefined}
+                        max={dateRangeBounds.maxDateKey ?? undefined}
+                        onChange={(e) => setEndDate(e.target.value)}
+                        className="rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1.5 text-xs font-mono text-[#0F172A] focus:outline-none focus:border-[#1D4ED8]"
+                      />
+                    </label>
+
+                    {hasActiveDateFilter && (
+                      <>
+                        <span className="text-xs font-mono tabular-nums text-[#1D4ED8] bg-[#EFF6FF] border border-blue-200 rounded-md px-2 py-1">
+                          {filteredReportDetail.incidents.length} de{' '}
+                          {activeReportDetail?.incidents.length ?? 0} ocorr.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStartDate('');
+                            setEndDate('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#CBD5E1] bg-white hover:bg-[#F8FAFC] text-[#475569] text-xs font-medium px-2.5 py-1.5 transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          Limpar
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </section>
+
+                {hasActiveDateFilter && filteredReportDetail.incidents.length === 0 ? (
+                  <div className="bg-white border border-[#E2E8F0] rounded-xl p-10 text-center max-w-xl mx-auto mt-6">
+                    <Calendar className="w-8 h-8 text-[#94A3B8] mx-auto mb-3" />
+                    <h3 className="font-display text-lg font-semibold text-[#0F172A]">
+                      Nenhuma ocorrência encontrada neste período
+                    </h3>
+                    <p className="mt-1.5 text-sm text-[#64748B]">
+                      Não há ocorrências finalizadas com natureza final entre{' '}
+                      <span className="font-mono text-[#0F172A]">
+                        {startDate ? formatDateKeyBr(startDate) : 'o início'}
+                      </span>{' '}
+                      e{' '}
+                      <span className="font-mono text-[#0F172A]">
+                        {endDate ? formatDateKeyBr(endDate) : 'o fim'}
+                      </span>
+                      .
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStartDate('');
+                        setEndDate('');
+                      }}
+                      className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-medium px-4 py-2 transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Exibir todas as datas
+                    </button>
+                  </div>
+                ) : activeTab === 'dashboard' ? (
+                  <DashboardView
+                    detail={filteredReportDetail}
+                    reports={reports}
+                    aiConfig={aiConfig}
+                    canEdit={permissions.canEdit}
+                    canDelete={
+                      permissions.canDelete &&
+                      (profile.perfilAcesso === 'ADMINISTRADOR' ||
+                        filteredReportDetail.report.userId === user.dbUserId)
+                    }
+                    onReanalyze={handleReanalyze}
+                    onDeleteReport={handleDeleteReport}
+                    onOpenIncident={handleOpenIncidentFromDashboard}
+                  />
+                ) : activeTab === 'manchas' ? (
+                  <CrimeHotspotsView
+                    detail={filteredReportDetail}
+                    startDate={startDate}
+                    endDate={endDate}
+                    onOpenIncident={handleOpenIncidentFromDashboard}
+                  />
+                ) : activeTab === 'impressao' ? (
+                  <PrintableReportView
+                    detail={filteredReportDetail}
+                    canExport={permissions.canExport}
+                    startDate={startDate}
+                    endDate={endDate}
+                    getToken={getToken}
+                    onOpenIncident={handleOpenIncidentFromDashboard}
+                  />
+                ) : (
+                  <IncidentsView
+                    incidents={filteredReportDetail.incidents}
+                    vehicles={filteredReportDetail.vehicles}
+                    selectedIncidentId={selectedIncidentId}
+                    onSelectIncident={(inc) => setSelectedIncidentId(inc ? inc.id : null)}
+                  />
+                )}
+              </>
             )}
           </Suspense>
         </main>

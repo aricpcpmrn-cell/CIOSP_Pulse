@@ -46,6 +46,8 @@ import {
 interface PrintableReportViewProps {
   detail: ReportDetail;
   canExport: boolean;
+  startDate?: string;
+  endDate?: string;
   getToken: () => Promise<string>;
   onOpenIncident: (incident: ReportIncident) => void;
 }
@@ -59,6 +61,8 @@ interface EnrichedCrimeIncident {
 export function PrintableReportView({
   detail,
   canExport,
+  startDate,
+  endDate,
   getToken,
   onOpenIncident,
 }: PrintableReportViewProps) {
@@ -275,7 +279,13 @@ export function PrintableReportView({
     const activeCrimes = PRIORITY_CRIME_ORDER.filter((t) => enabledTypes[t]);
     await api.auditReportExport(
       detail.report.id,
-      { format, fileName, crimeTypes: activeCrimes },
+      {
+        format,
+        fileName,
+        crimeTypes: activeCrimes,
+        ...(startDate ? { startDate } : {}),
+        ...(endDate ? { endDate } : {}),
+      },
       getToken
     );
   };

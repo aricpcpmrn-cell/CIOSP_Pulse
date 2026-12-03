@@ -51,6 +51,7 @@ import {
   createTaskForUser,
   deleteReportByScope,
   deleteTaskForUser,
+  getConsolidatedReportDetail,
   getReportDetailById,
   listAllReports,
   listTasksByUser,
@@ -231,16 +232,27 @@ const batchTasksSchema = z.object({
   tasks: z.array(createTaskSchema).min(1).max(20),
 });
 
+const optionalIsoDateSchema = z
+  .string()
+  .trim()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, 'Data inválida (use AAAA-MM-DD).')
+  .optional()
+  .or(z.literal(''));
+
 const spatialQuerySchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
   radiusMeters: z.number().min(100).max(25000).default(1000),
+  startDate: optionalIsoDateSchema,
+  endDate: optionalIsoDateSchema,
 });
 
 const auditExportSchema = z.object({
   format: z.enum(['pdf', 'print']).default('pdf'),
   fileName: z.string().trim().max(200).optional(),
   crimeTypes: z.array(z.string().trim().max(40)).max(10).optional(),
+  startDate: optionalIsoDateSchema,
+  endDate: optionalIsoDateSchema,
 });
 
 function buildAnalysisInputFromParsed(
@@ -1152,6 +1164,90 @@ export function createApiApp() {
     }
   });
 
+  app.get('/api/reports/consolidated', requireAuth, async (_req: AuthRequest, res) => {
+    try {
+      const detail = await getConsolidatedReportDetail();
+      if (!detail) {
+        return res.status(404).json({ error: 'Nenhum relatório encontrado na base.' });
+      }
+      res.json(detail);
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : 'Erro ao consolidar relatórios.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post(
+    '/api/reports/consolidated/spatial-query',
+    requireAuth,
+    async (req: AuthRequest, res) => {
+      const parsed = spatialQuerySchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Parâmetros espaciais inválidos.' });
+      }
+      try {
+        const result = await queryIncidentsWithinRadius({
+          reportId: null,
+          lat: parsed.data.lat,
+          lng: parsed.data.lng,
+          radiusMeters: parsed.data.radiusMeters,
+          startDate: parsed.data.startDate || null,
+          endDate: parsed.data.endDate || null,
+        });
+        if (!result) {
+          return res.status(404).json({ error: 'Nenhum relatório encontrado na base.' });
+        }
+        res.json(result);
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro na consulta espacial.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  app.post(
+    '/api/reports/consolidated/audit-export',
+    requireAuth,
+    requireRole('ADMINISTRADOR', 'ANALISTA'),
+    async (req: AuthRequest, res) => {
+      const parsed = auditExportSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({ error: 'Parâmetros de exportação inválidos.' });
+      }
+      try {
+        const detail = await getConsolidatedReportDetail();
+        if (!detail) {
+          return res.status(404).json({ error: 'Nenhum relatório encontrado na base.' });
+        }
+
+        await recordAuditLog({
+          actorProfileId: req.profile!.id,
+          actorEmail: req.profile!.email,
+          actorRole: req.profile!.perfilAcesso,
+          action: 'REPORT_EXPORT',
+          targetType: 'report',
+          targetId: 'consolidated',
+          details: {
+            format: parsed.data.format,
+            fileName: parsed.data.fileName ?? detail.report.fileName,
+            crimeTypes: parsed.data.crimeTypes ?? [],
+            startDate: parsed.data.startDate || null,
+            endDate: parsed.data.endDate || null,
+          },
+          ipAddress: getClientIp(req),
+        });
+
+        res.json({ authorized: true });
+      } catch (error: unknown) {
+        const message =
+          error instanceof Error ? error.message : 'Erro ao autorizar exportação.';
+        res.status(500).json({ error: message });
+      }
+    }
+  );
+
   app.get('/api/reports/:id', requireAuth, async (req: AuthRequest, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
@@ -1184,6 +1280,8 @@ export function createApiApp() {
         lat: parsed.data.lat,
         lng: parsed.data.lng,
         radiusMeters: parsed.data.radiusMeters,
+        startDate: parsed.data.startDate || null,
+        endDate: parsed.data.endDate || null,
       });
       if (!result) {
         return res.status(404).json({ error: 'Relatório não encontrado.' });
@@ -1530,6 +1628,8 @@ export function createApiApp() {
             format: parsed.data.format,
             fileName: parsed.data.fileName ?? detail.report.fileName,
             crimeTypes: parsed.data.crimeTypes ?? [],
+            startDate: parsed.data.startDate || null,
+            endDate: parsed.data.endDate || null,
           },
           ipAddress: getClientIp(req),
         });

@@ -14,6 +14,14 @@ import {
   computeFinalizedSummaryMetrics,
   isCountableIncident,
 } from '../lib/incidentFilter.ts';
+import {
+  deduplicateIncidentsByProtocol,
+  formatDateKeyBr,
+  getDateBoundsFromIncidents,
+  parseIncidentDateKey,
+} from '../lib/dateFilter.ts';
+import { resolveIncidentNeighborhood } from '../lib/crimeReportUtils.ts';
+import { analyzePoliceReportWithNemotron } from '../lib/openrouter.ts';
 
 export interface CreateReportPayload {
   userId: number;
@@ -222,6 +230,253 @@ export async function getReportDetailForUser(reportId: number, userId: number) {
   } catch (error) {
     console.error('Database error in getReportDetailForUser:', error);
     throw new Error('Não foi possível carregar os detalhes do relatório.', {
+      cause: error,
+    });
+  }
+}
+
+/**
+ * Consolidates (accumulates) all imported institutional reports into a single unified view,
+ * filtering strictly by Situação: Finalizado + Naturezas Finais and deduplicating overlapping
+ * protocols across reports (newest import takes precedence).
+ */
+export async function getConsolidatedReportDetail() {
+  try {
+    const reports = await db
+      .select()
+      .from(policeReports)
+      .orderBy(desc(policeReports.createdAt));
+
+    if (reports.length === 0) return null;
+
+    const reportIds = reports.map((r) => r.id);
+    const reportRank = new Map<number, number>(reports.map((r, idx) => [r.id, idx]));
+
+    const [allIncidents, allVehicles, allStatistics] = await Promise.all([
+      db
+        .select()
+        .from(reportIncidents)
+        .where(inArray(reportIncidents.reportId, reportIds)),
+      db
+        .select()
+        .from(reportVehicles)
+        .where(inArray(reportVehicles.reportId, reportIds)),
+      db
+        .select()
+        .from(reportStatistics)
+        .where(inArray(reportStatistics.reportId, reportIds)),
+    ]);
+
+    const countableIncidents = allIncidents
+      .filter((inc) => isCountableIncident(inc))
+      .sort((a, b) => {
+        const rankDiff = (reportRank.get(a.reportId) ?? 9999) - (reportRank.get(b.reportId) ?? 9999);
+        if (rankDiff !== 0) return rankDiff;
+        const seqDiff = a.sequenceNumber - b.sequenceNumber;
+        if (seqDiff !== 0) return seqDiff;
+        return b.id - a.id;
+      });
+
+    const deduplicatedIncidents = deduplicateIncidentsByProtocol(countableIncidents).sort(
+      (a, b) => {
+        const keyA = parseIncidentDateKey(a) ?? '';
+        const keyB = parseIncidentDateKey(b) ?? '';
+        if (keyA !== keyB) return keyB.localeCompare(keyA);
+        const hourA = a.triggerHour ?? -1;
+        const hourB = b.triggerHour ?? -1;
+        if (hourA !== hourB) return hourB - hourA;
+        return a.sequenceNumber - b.sequenceNumber;
+      }
+    );
+
+    const retainedReportProtocols = new Set<string>();
+    for (const inc of deduplicatedIncidents) {
+      const proto = (inc.protocol || '').trim().toLowerCase();
+      if (proto) {
+        retainedReportProtocols.add(`${inc.reportId}:${proto}`);
+      }
+    }
+
+    const vehicles = allVehicles.filter((v) => {
+      const proto = (v.incidentProtocol || '').trim().toLowerCase();
+      return proto ? retainedReportProtocols.has(`${v.reportId}:${proto}`) : false;
+    });
+
+    // Sum operator rankings across reports
+    const preservedMap = new Map<
+      string,
+      { dimension: string; groupName: string | null; label: string; count: number; secondaryCount: number }
+    >();
+    for (const s of allStatistics) {
+      if (
+        s.dimension === 'operador_atendimento' ||
+        s.dimension === 'operador_despacho'
+      ) {
+        const key = `${s.dimension}::${s.label.trim().toLowerCase()}`;
+        const prev = preservedMap.get(key);
+        if (prev) {
+          prev.count += s.count;
+          prev.secondaryCount += s.secondaryCount;
+        } else {
+          preservedMap.set(key, {
+            dimension: s.dimension,
+            groupName: s.groupName,
+            label: s.label.trim(),
+            count: s.count,
+            secondaryCount: s.secondaryCount,
+          });
+        }
+      }
+    }
+
+    // Recompute bairro counts directly from deduplicated finalized incidents (no double-counting)
+    const bairroCounts = new Map<string, number>();
+    for (const inc of deduplicatedIncidents) {
+      const bairro = resolveIncidentNeighborhood(inc, allStatistics);
+      if (bairro) {
+        bairroCounts.set(bairro, (bairroCounts.get(bairro) ?? 0) + 1);
+      }
+    }
+    bairroCounts.forEach((count, label) => {
+      preservedMap.set(`bairro::${label.toLowerCase()}`, {
+        dimension: 'bairro',
+        groupName: null,
+        label,
+        count,
+        secondaryCount: 0,
+      });
+    });
+
+    const rebuiltStats = buildFinalizedStatistics(
+      deduplicatedIncidents,
+      Array.from(preservedMap.values())
+    ).map((s, idx) => ({
+      id: -(idx + 1),
+      reportId: 0,
+      dimension: s.dimension,
+      groupName: s.groupName,
+      label: s.label,
+      count: s.count,
+      secondaryCount: s.secondaryCount,
+    }));
+
+    const metrics = computeFinalizedSummaryMetrics(deduplicatedIncidents);
+    const bounds = getDateBoundsFromIncidents(deduplicatedIncidents);
+    const latestReport = reports[0];
+    const oldestReport = reports[reports.length - 1];
+
+    const periodStart = bounds.minDateKey
+      ? formatDateKeyBr(bounds.minDateKey)
+      : oldestReport.periodStart;
+    const periodEnd = bounds.maxDateKey
+      ? formatDateKeyBr(bounds.maxDateKey)
+      : latestReport.periodEnd;
+
+    const totalPages = reports.reduce((acc, r) => acc + (r.totalPages || 0), 0);
+    const title = `Base Consolidada · ${reports.length} ${
+      reports.length === 1 ? 'relatório' : 'relatórios'
+    }`;
+
+    let aiSummary = latestReport.aiSummary;
+    let aiKeyInsights = latestReport.aiKeyInsights;
+    let aiCriticalHighlights = latestReport.aiCriticalHighlights;
+    let aiRecommendations = latestReport.aiRecommendations;
+    let aiModelUsed = latestReport.aiModelUsed;
+
+    if (reports.length > 1 || !aiSummary) {
+      const severityRank: Record<string, number> = {
+        critica: 0,
+        alta: 1,
+        media: 2,
+        baixa: 3,
+      };
+      const localAnalysis = await analyzePoliceReportWithNemotron(
+        {
+          title,
+          periodStart,
+          periodEnd,
+          ccoName: latestReport.ccoName || 'CIOSP',
+          totalCalls: metrics.totalCalls,
+          totalOccurrences: metrics.totalOccurrences,
+          totalWithDispatch: metrics.totalWithDispatch,
+          totalWithoutDispatch: metrics.totalWithoutDispatch,
+          totalUnitsDispatched: metrics.totalUnitsDispatched,
+          totalFlagrantes: metrics.totalFlagrantes,
+          avgResponseMinutes: metrics.avgResponseMinutes,
+          topNatures: rebuiltStats
+            .filter((s) => s.dimension === 'natureza_final')
+            .sort((a, b) => b.count - a.count)
+            .map((s) => ({ label: s.label, count: s.count })),
+          topNeighborhoods: rebuiltStats
+            .filter((s) => s.dimension === 'bairro')
+            .sort((a, b) => b.count - a.count)
+            .map((s) => ({ label: s.label, count: s.count })),
+          battalionDispatch: rebuiltStats
+            .filter((s) => s.dimension === 'empenhos_batalhao')
+            .map((s) => ({
+              label: s.label,
+              withDispatch: s.count,
+              withoutDispatch: s.secondaryCount,
+            })),
+          criticalIncidents: [...deduplicatedIncidents]
+            .sort(
+              (a, b) =>
+                (severityRank[a.severity] ?? 3) - (severityRank[b.severity] ?? 3)
+            )
+            .slice(0, 20)
+            .map((inc) => ({
+              protocol: inc.protocol,
+              initialNature: inc.initialNature,
+              finalNature: inc.finalNature,
+              battalion: inc.battalion,
+              triggeredAt: inc.triggeredAt,
+              address: inc.address,
+              wasDispatched: inc.wasDispatched,
+              isFlagrante: inc.isFlagrante,
+              finalizationReason: inc.finalizationReason,
+              narrative: inc.narrative,
+              fieldReport: inc.fieldReport,
+            })),
+          vehiclesCount: vehicles.length,
+        },
+        { allowExternalAi: false }
+      );
+      aiSummary = localAnalysis.aiSummary;
+      aiKeyInsights = localAnalysis.aiKeyInsights;
+      aiCriticalHighlights = localAnalysis.aiCriticalHighlights;
+      aiRecommendations = localAnalysis.aiRecommendations;
+      aiModelUsed = localAnalysis.aiModelUsed;
+    }
+
+    return {
+      report: {
+        ...latestReport,
+        id: 0,
+        fileName: `${reports.length} relatórios consolidados`,
+        title,
+        periodStart,
+        periodEnd,
+        totalPages,
+        totalCalls: metrics.totalCalls,
+        totalOccurrences: metrics.totalOccurrences,
+        totalWithDispatch: metrics.totalWithDispatch,
+        totalWithoutDispatch: metrics.totalWithoutDispatch,
+        totalUnitsDispatched: metrics.totalUnitsDispatched,
+        totalFlagrantes: metrics.totalFlagrantes,
+        avgResponseMinutes: metrics.avgResponseMinutes,
+        aiSummary,
+        aiKeyInsights,
+        aiCriticalHighlights,
+        aiRecommendations,
+        aiModelUsed,
+      },
+      incidents: deduplicatedIncidents,
+      vehicles,
+      statistics: rebuiltStats,
+    };
+  } catch (error) {
+    console.error('Database error in getConsolidatedReportDetail:', error);
+    throw new Error('Não foi possível consolidar os relatórios da base.', {
       cause: error,
     });
   }

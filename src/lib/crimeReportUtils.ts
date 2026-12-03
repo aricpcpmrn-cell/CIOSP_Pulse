@@ -1,4 +1,4 @@
-import { ReportIncident, ReportStatistic } from '../types.ts';
+import { ReportIncident } from '../types.ts';
 
 export type PriorityCrimeType = 'roubo' | 'furto' | 'arrombamento' | 'homicidio';
 
@@ -139,8 +139,13 @@ const NATAL_NEIGHBORHOOD_CENTROIDS: Array<{ name: string; lat: number; lng: numb
 ];
 
 export function resolveIncidentNeighborhood(
-  incident: ReportIncident,
-  statistics: ReportStatistic[]
+  incident: {
+    address: string | null;
+    latitude: number | null;
+    longitude: number | null;
+    battalion: string | null;
+  },
+  statistics: Array<{ dimension: string; label: string }>
 ): string {
   const addrNorm = normalizeText(incident.address);
 

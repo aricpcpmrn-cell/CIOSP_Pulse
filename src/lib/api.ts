@@ -184,6 +184,9 @@ export const api = {
   listReports: (getToken: () => Promise<string>) =>
     authFetch<{ reports: PoliceReportSummary[] }>('/api/reports', getToken),
 
+  getConsolidatedReport: (getToken: () => Promise<string>) =>
+    authFetch<ReportDetail>('/api/reports/consolidated', getToken),
+
   getReport: (id: number, getToken: () => Promise<string>) =>
     authFetch<ReportDetail>(`/api/reports/${id}`, getToken),
 
@@ -241,11 +244,19 @@ export const api = {
 
   auditReportExport: (
     id: number,
-    payload: { format: 'pdf' | 'print'; fileName?: string; crimeTypes?: string[] },
+    payload: {
+      format: 'pdf' | 'print';
+      fileName?: string;
+      crimeTypes?: string[];
+      startDate?: string;
+      endDate?: string;
+    },
     getToken: () => Promise<string>
   ) =>
     authFetch<{ authorized: boolean }>(
-      `/api/reports/${id}/audit-export`,
+      id === 0
+        ? '/api/reports/consolidated/audit-export'
+        : `/api/reports/${id}/audit-export`,
       getToken,
       {
         method: 'POST',
@@ -260,11 +271,19 @@ export const api = {
 
   querySpatialRadius: (
     reportId: number,
-    payload: { lat: number; lng: number; radiusMeters: number },
+    payload: {
+      lat: number;
+      lng: number;
+      radiusMeters: number;
+      startDate?: string;
+      endDate?: string;
+    },
     getToken: () => Promise<string>
   ) =>
     authFetch<SpatialRadiusQueryResult>(
-      `/api/reports/${reportId}/spatial-query`,
+      reportId === 0
+        ? '/api/reports/consolidated/spatial-query'
+        : `/api/reports/${reportId}/spatial-query`,
       getToken,
       {
         method: 'POST',

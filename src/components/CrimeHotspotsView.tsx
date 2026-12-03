@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Circle, MapContainer, TileLayer } from 'react-leaflet';
 import {
   Crosshair,
@@ -30,6 +30,8 @@ import { CrimeAnalyticsCharts } from './CrimeAnalyticsCharts.tsx';
 
 interface CrimeHotspotsViewProps {
   detail: ReportDetail;
+  startDate?: string;
+  endDate?: string;
   onOpenIncident: (incident: ReportIncident) => void;
 }
 
@@ -104,7 +106,12 @@ function extractNeighborhoodLabel(address: string | null): string {
   return address.slice(0, 32);
 }
 
-export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewProps) {
+export function CrimeHotspotsView({
+  detail,
+  startDate,
+  endDate,
+  onOpenIncident,
+}: CrimeHotspotsViewProps) {
   const { getToken } = useAuth();
 
   const [battalionFilter, setBattalionFilter] = useState<string>('todos');
@@ -371,6 +378,11 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
     [filteredIncidents]
   );
 
+  useEffect(() => {
+    setSpatialResult(null);
+    setSpatialError(null);
+  }, [detail.report.id, startDate, endDate]);
+
   const runSpatialRadiusQuery = useCallback(
     async (lat: number, lng: number, radiusOverride?: number) => {
       const radiusMeters = radiusOverride ?? spatialRadiusMeters;
@@ -379,7 +391,13 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
       try {
         const res = await api.querySpatialRadius(
           detail.report.id,
-          { lat, lng, radiusMeters },
+          {
+            lat,
+            lng,
+            radiusMeters,
+            ...(startDate ? { startDate } : {}),
+            ...(endDate ? { endDate } : {}),
+          },
           getToken
         );
         setSpatialResult(res);
@@ -391,7 +409,7 @@ export function CrimeHotspotsView({ detail, onOpenIncident }: CrimeHotspotsViewP
         setSpatialLoading(false);
       }
     },
-    [detail.report.id, getToken, spatialRadiusMeters]
+    [detail.report.id, endDate, getToken, spatialRadiusMeters, startDate]
   );
 
   const handleFocusHotspot = useCallback(
