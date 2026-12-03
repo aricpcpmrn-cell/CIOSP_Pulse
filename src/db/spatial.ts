@@ -106,6 +106,7 @@ export async function queryIncidentsWithinRadius(params: {
           )::double precision AS "distanceMeters"
         FROM public.report_incidents ri
         WHERE ri.report_id = ${reportId}
+          AND LOWER(TRIM(COALESCE(ri.status, ''))) IN ('finalizado', 'finalizada')
           AND ri.latitude IS NOT NULL
           AND ri.longitude IS NOT NULL
           AND ST_DWithin(

@@ -262,15 +262,12 @@ export function DashboardView({
       {/* 4-Column Flat KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-[#E2E8F0] rounded-xl p-5">
-          <p className="text-xs font-medium text-[#64748B]">Chamados / Ocorrências</p>
+          <p className="text-xs font-medium text-[#64748B]">Ocorrências Finalizadas</p>
           <p className="mt-2 font-display text-3xl font-semibold text-[#0F172A] tabular-nums">
-            {report.totalCalls}
-            <span className="text-base font-normal text-[#64748B] ml-2">
-              / {report.totalOccurrences}
-            </span>
+            {report.totalOccurrences}
           </p>
           <p className="mt-1.5 text-xs text-[#64748B] tabular-nums">
-            {incidents.length} registros detalhados extraídos
+            Somente Situação: Finalizado ({incidents.length} registros)
           </p>
         </div>
 

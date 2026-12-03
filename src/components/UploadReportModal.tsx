@@ -238,7 +238,7 @@ export function UploadReportModal({
                 Testar com o documento anexado
               </p>
               <p className="text-xs text-[#64748B] mt-0.5">
-                RelatorioServico_2026-12-01 (CIOSP Natal · 154 chamados · 83 páginas)
+                RelatorioServico_2026-12-01 (CIOSP Natal · 136 ocorrências finalizadas · 83 páginas)
               </p>
             </div>
             <button

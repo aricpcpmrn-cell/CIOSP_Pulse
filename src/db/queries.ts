@@ -1,4 +1,4 @@
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   AiRecommendation,
@@ -9,6 +9,11 @@ import {
   reportStatistics,
   reportVehicles,
 } from './schema.ts';
+import {
+  buildFinalizedStatistics,
+  computeFinalizedSummaryMetrics,
+  isFinalizedIncidentStatus,
+} from '../lib/incidentFilter.ts';
 
 export interface CreateReportPayload {
   userId: number;
@@ -40,12 +45,55 @@ export interface CreateReportPayload {
   statistics: Array<Omit<typeof reportStatistics.$inferInsert, 'id' | 'reportId'>>;
 }
 
+async function applyFinalizedSummaryCounts(
+  reports: Array<typeof policeReports.$inferSelect>
+) {
+  if (reports.length === 0) return reports;
+
+  const reportIds = reports.map((r) => r.id);
+  const aggRows = await db
+    .select({
+      reportId: reportIncidents.reportId,
+      totalRows: sql<number>`count(*)::int`,
+      finalizedCount: sql<number>`count(*) filter (where lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada'))::int`,
+      withDispatch: sql<number>`count(*) filter (where lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada') and ${reportIncidents.wasDispatched} = true)::int`,
+      withoutDispatch: sql<number>`count(*) filter (where lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada') and ${reportIncidents.wasDispatched} = false)::int`,
+      flagrantes: sql<number>`count(*) filter (where lower(trim(coalesce(${reportIncidents.status}, ''))) in ('finalizado', 'finalizada') and ${reportIncidents.isFlagrante} = true)::int`,
+    })
+    .from(reportIncidents)
+    .where(inArray(reportIncidents.reportId, reportIds))
+    .groupBy(reportIncidents.reportId);
+
+  const aggByReport = new Map(aggRows.map((row) => [row.reportId, row]));
+
+  return reports.map((report) => {
+    const agg = aggByReport.get(report.id);
+    if (!agg || agg.totalRows === 0) return report;
+    if (
+      agg.finalizedCount === report.totalOccurrences &&
+      agg.finalizedCount === report.totalCalls &&
+      agg.totalRows === agg.finalizedCount
+    ) {
+      return report;
+    }
+    return {
+      ...report,
+      totalCalls: agg.finalizedCount,
+      totalOccurrences: agg.finalizedCount,
+      totalWithDispatch: agg.withDispatch,
+      totalWithoutDispatch: agg.withoutDispatch,
+      totalFlagrantes: agg.flagrantes,
+    };
+  });
+}
+
 export async function listAllReports() {
   try {
-    return await db
+    const rows = await db
       .select()
       .from(policeReports)
       .orderBy(desc(policeReports.createdAt));
+    return await applyFinalizedSummaryCounts(rows);
   } catch (error) {
     console.error('Database error in listAllReports:', error);
     throw new Error('Não foi possível carregar os relatórios.', { cause: error });
@@ -54,11 +102,12 @@ export async function listAllReports() {
 
 export async function listReportsByUser(userId: number) {
   try {
-    return await db
+    const rows = await db
       .select()
       .from(policeReports)
       .where(eq(policeReports.userId, userId))
       .orderBy(desc(policeReports.createdAt));
+    return await applyFinalizedSummaryCounts(rows);
   } catch (error) {
     console.error('Database error in listReportsByUser:', error);
     throw new Error('Não foi possível carregar os relatórios.', { cause: error });
@@ -66,7 +115,7 @@ export async function listReportsByUser(userId: number) {
 }
 
 async function hydrateReportDetail(report: typeof policeReports.$inferSelect) {
-  const [incidents, vehicles, statistics] = await Promise.all([
+  const [allIncidents, allVehicles, allStatistics] = await Promise.all([
     db
       .select()
       .from(reportIncidents)
@@ -82,11 +131,55 @@ async function hydrateReportDetail(report: typeof policeReports.$inferSelect) {
       .where(eq(reportStatistics.reportId, report.id)),
   ]);
 
+  const incidents = allIncidents.filter((inc) =>
+    isFinalizedIncidentStatus(inc.status)
+  );
+  const needsRecompute =
+    allIncidents.length > 0 &&
+    (incidents.length !== allIncidents.length ||
+      report.totalCalls !== incidents.length ||
+      report.totalOccurrences !== incidents.length);
+
+  if (!needsRecompute) {
+    return {
+      report,
+      incidents,
+      vehicles: allVehicles,
+      statistics: allStatistics,
+    };
+  }
+
+  const finalizedProtocols = new Set(incidents.map((inc) => inc.protocol));
+  const vehicles = allVehicles.filter((v) =>
+    finalizedProtocols.has(v.incidentProtocol)
+  );
+  const metrics = computeFinalizedSummaryMetrics(incidents);
+  const rebuiltStats = buildFinalizedStatistics(incidents, allStatistics).map(
+    (s, idx) => ({
+      id: -(idx + 1),
+      reportId: report.id,
+      dimension: s.dimension,
+      groupName: s.groupName,
+      label: s.label,
+      count: s.count,
+      secondaryCount: s.secondaryCount,
+    })
+  );
+
   return {
-    report,
+    report: {
+      ...report,
+      totalCalls: metrics.totalCalls,
+      totalOccurrences: metrics.totalOccurrences,
+      totalWithDispatch: metrics.totalWithDispatch,
+      totalWithoutDispatch: metrics.totalWithoutDispatch,
+      totalUnitsDispatched: metrics.totalUnitsDispatched,
+      totalFlagrantes: metrics.totalFlagrantes,
+      avgResponseMinutes: metrics.avgResponseMinutes,
+    },
     incidents,
     vehicles,
-    statistics,
+    statistics: rebuiltStats,
   };
 }
 

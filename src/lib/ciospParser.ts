@@ -1,5 +1,10 @@
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import * as pdfjsWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
+import {
+  buildFinalizedStatistics,
+  computeFinalizedSummaryMetrics,
+  isFinalizedIncidentStatus,
+} from './incidentFilter.ts';
 
 // Pre-register the legacy worker handler on globalThis so pdfjs-dist runs its
 // fake worker directly in-process without dynamically importing workerSrc
@@ -979,85 +984,44 @@ export async function parseCiospPdf(
     vehicles.push(...parsed.vehicles);
   }
 
-  // Deduplicate vehicles by plate + protocol
+  // Keep strictly occurrences with Situação: Finalizado
+  const finalizedIncidents = incidents.filter((inc) =>
+    isFinalizedIncidentStatus(inc.status)
+  );
+  const finalizedProtocols = new Set(finalizedIncidents.map((inc) => inc.protocol));
+
+  // Deduplicate vehicles by plate + protocol and keep only those linked to finalized occurrences
   const seenVehicles = new Set<string>();
   const uniqueVehicles = vehicles.filter((v) => {
+    if (!finalizedProtocols.has(v.incidentProtocol)) return false;
     const key = `${v.incidentProtocol}:${v.plate}`;
     if (seenVehicles.has(key)) return false;
     seenVehicles.add(key);
     return true;
   });
 
-  // Fallback derived statistics if any core dimension is missing
-  const hasDim = (dim: string) =>
-    summaryData.statistics.some((s) => s.dimension === dim);
+  const statistics = buildFinalizedStatistics(
+    finalizedIncidents,
+    summaryData.statistics
+  );
 
-  const statistics = [...summaryData.statistics];
-
-  if (!hasDim('natureza_inicial') && incidents.length > 0) {
-    const counts = new Map<string, number>();
-    for (const inc of incidents) {
-      counts.set(inc.initialNature, (counts.get(inc.initialNature) || 0) + 1);
-    }
-    counts.forEach((count, label) => {
-      statistics.push({
-        dimension: 'natureza_inicial',
-        groupName: null,
-        label,
-        count,
-        secondaryCount: 0,
-      });
-    });
-  }
-
-  if (!hasDim('empenhos_batalhao') && incidents.length > 0) {
-    const map = new Map<string, { dispatched: number; undispatched: number }>();
-    for (const inc of incidents) {
-      const b = inc.battalion || 'Outros';
-      const cur = map.get(b) || { dispatched: 0, undispatched: 0 };
-      if (inc.wasDispatched) cur.dispatched += 1;
-      else cur.undispatched += 1;
-      map.set(b, cur);
-    }
-    map.forEach((val, label) => {
-      statistics.push({
-        dimension: 'empenhos_batalhao',
-        groupName: 'PMRN',
-        label,
-        count: val.dispatched,
-        secondaryCount: val.undispatched,
-      });
-    });
-  }
-
-  const totalCalls =
-    summaryData.totalCallsFromTable || incidents.length || 0;
-  const totalOccurrences =
-    summaryData.totalOccurrencesFromTable || incidents.length || totalCalls;
-  const totalWithDispatch =
-    summaryData.totalWithDispatchFromTable ??
-    incidents.filter((i) => i.wasDispatched).length;
-  const totalWithoutDispatch =
-    summaryData.totalWithoutDispatchFromTable ??
-    incidents.filter((i) => !i.wasDispatched).length;
-  const totalUnitsDispatched =
-    summaryData.totalUnitsDispatchedFromTable ??
-    incidents.reduce((acc, i) => acc + i.dispatchedUnits.length, 0);
-  const totalFlagrantes = incidents.filter((i) => i.isFlagrante).length;
-
-  const validDelays = incidents
-    .map((i) => i.dispatchDelayMinutes)
-    .filter((v): v is number => v !== null && v >= 0 && v <= 180);
-  const avgResponseMinutes =
-    validDelays.length > 0
-      ? Number(
-          (validDelays.reduce((a, b) => a + b, 0) / validDelays.length).toFixed(1)
-        )
-      : null;
+  const {
+    totalCalls,
+    totalOccurrences,
+    totalWithDispatch,
+    totalWithoutDispatch,
+    totalUnitsDispatched,
+    totalFlagrantes,
+    avgResponseMinutes,
+  } = computeFinalizedSummaryMetrics(finalizedIncidents);
 
   const title = periodStart
     ? `Relatório CIOSP · ${periodStart.split(' ')[0]}${periodEnd ? ` a ${periodEnd.split(' ')[0]}` : ''}`
     : `Relatório CIOSP · ${fileName.replace(/\.pdf$/i, '')}`;
+
+  const filtersWithStatus = rawFilters.includes('Situação: Finalizado')
+    ? rawFilters
+    : [...rawFilters, 'Situação: Finalizado'];
 
   return {
     title,
@@ -1078,8 +1042,8 @@ export async function parseCiospPdf(
     totalUnitsDispatched,
     totalFlagrantes,
     avgResponseMinutes,
-    rawFilters,
-    incidents,
+    rawFilters: filtersWithStatus,
+    incidents: finalizedIncidents,
     vehicles: uniqueVehicles,
     statistics,
   };

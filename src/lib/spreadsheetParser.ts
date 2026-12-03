@@ -5,6 +5,7 @@ import {
   ParsedStatistic,
   ParsedVehicle,
 } from './ciospParser.ts';
+import { isFinalizedIncidentStatus } from './incidentFilter.ts';
 
 function normalizeKey(raw: string): string {
   return raw
@@ -429,13 +430,16 @@ export async function parseCiospSpreadsheet(
       lastDate = triggeredAt;
     }
 
+    const statusColRaw = pickColumn(row, ['situacao', 'status']);
+    if (statusColRaw !== null && !isFinalizedIncidentStatus(String(statusColRaw))) {
+      return;
+    }
+
     const finalizationReasonRaw = pickColumn(row, [
       'motivo_finalizacao',
       'finalizacao',
       'desfecho',
       'resultado',
-      'situacao',
-      'status',
     ]);
     const finalizationReason = finalizationReasonRaw
       ? String(finalizationReasonRaw).trim().toUpperCase()
@@ -502,7 +506,7 @@ export async function parseCiospSpreadsheet(
       finalNature,
       callerName: null,
       callerPhone: null,
-      status: finalizationReason || 'IMPORTADO',
+      status: 'Finalizado',
       triggeredAt,
       occurrenceAt: triggeredAt,
       finishedAt: null,
