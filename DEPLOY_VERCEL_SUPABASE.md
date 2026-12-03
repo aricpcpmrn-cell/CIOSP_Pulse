@@ -110,7 +110,7 @@ Configure em **Vercel -> Project Settings -> Environment Variables** marcando **
 | `SUPABASE_SERVICE_ROLE_KEY` | Servidor | Sim | Chave `service_role` exclusiva do servidor (**nunca** use prefixo `VITE_`) |
 | `APP_URL` | Servidor | Recomendado | URL pública na Vercel (`https://ciosppulse.vercel.app`) |
 | `AUTH_JWT_SECRET` | Servidor | Opcional | Necessária apenas se quiser habilitar fallback de sessão assinada pelo servidor (>= 32 caracteres); não necessária com Supabase Auth nativo |
-| `VITE_OSM_TILE_URL` | Frontend | Opcional | Servidor próprio de tiles OpenStreetMap (padrão: CARTO/OSM gratuito) |
+| `VITE_OSM_TILE_URL` | Frontend | Opcional | Servidor próprio de tiles OpenStreetMap (padrão: OpenStreetMap gratuito sem chave de API) |
 | `VITE_OSM_TILE_ATTRIBUTION` | Frontend | Opcional | Texto de atribuição do servidor próprio de tiles OSM |
 | `OPENROUTER_API_KEY` | Servidor | Opcional | Chave OpenRouter (exclusiva do servidor) |
 | `OPENROUTER_MODEL` | Servidor | Opcional | `nvidia/nemotron-3-ultra-550b-a55b` |

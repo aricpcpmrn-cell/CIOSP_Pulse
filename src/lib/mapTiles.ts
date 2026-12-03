@@ -1,6 +1,6 @@
 import { PRIORITY_CRIME_META, PriorityCrimeType } from './crimeReportUtils.ts';
 
-export type OsmTileProviderId = 'carto_positron' | 'carto_voyager' | 'osm_standard' | 'custom';
+export type OsmTileProviderId = 'osm_standard' | 'osm_hot' | 'osm_fr' | 'custom';
 
 export interface OsmTileProviderConfig {
   id: OsmTileProviderId;
@@ -31,33 +31,33 @@ export const OSM_TILE_PROVIDERS: OsmTileProviderConfig[] = [
       ]
     : []),
   {
-    id: 'carto_positron',
-    label: 'CARTO Claro (OSM)',
-    description: 'Base OpenStreetMap limpa e otimizada para alto volume e manchas de calor',
-    url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
-    attribution:
-      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-    subdomains: 'abcd',
-    maxZoom: 20,
-  },
-  {
-    id: 'carto_voyager',
-    label: 'CARTO Detalhado (OSM)',
-    description: 'Base OpenStreetMap com vias, bairros e referências urbanas em destaque',
-    url: 'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-    attribution:
-      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-    subdomains: 'abcd',
-    maxZoom: 20,
-  },
-  {
     id: 'osm_standard',
     label: 'OpenStreetMap Padrão',
-    description: 'Tiles oficiais do OpenStreetMap (uso moderado conforme política OSMF)',
+    description: 'Base oficial do OpenStreetMap com vias, bairros e referências urbanas (sem chave de API)',
     url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
     attribution:
       '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
     maxZoom: 19,
+  },
+  {
+    id: 'osm_hot',
+    label: 'OSM Claro (Humanitário)',
+    description: 'Estilo suave do Humanitarian OpenStreetMap Team, ideal para contraste de manchas de calor',
+    url: 'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png',
+    attribution:
+      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · Tiles <a href="https://www.hotosm.org/">HOT</a>',
+    subdomains: 'abc',
+    maxZoom: 19,
+  },
+  {
+    id: 'osm_fr',
+    label: 'OSM Urbano Detalhado',
+    description: 'Base OpenStreetMap França com alto detalhamento viário e edificações urbanas',
+    url: 'https://{s}.tile.openstreetmap.fr/osmfr/{z}/{x}/{y}.png',
+    attribution:
+      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · <a href="https://www.openstreetmap.fr/">OSM France</a>',
+    subdomains: 'abc',
+    maxZoom: 20,
   },
 ];
 
@@ -69,8 +69,8 @@ export function getTileProvider(id: OsmTileProviderId): OsmTileProviderConfig {
 }
 
 // ============================================================================
-// Client-side OpenStreetMap / CARTO tile compositor for vector PDF embedding
-// Zero external geocoding, zero Google APIs, zero sensitive data transmitted
+// Client-side OpenStreetMap tile compositor for vector PDF embedding
+// Zero external geocoding, zero Google/CARTO paid APIs, zero sensitive data transmitted
 // ============================================================================
 
 const TILE_SIZE = 256;
@@ -109,6 +109,24 @@ function loadCorsImage(url: string, timeoutMs = 4500): Promise<HTMLImageElement 
   });
 }
 
+function resolvePdfTileUrls(zoom: number, x: number, y: number): [string, string] {
+  const subdomains = ['a', 'b', 'c'];
+  const sub = subdomains[Math.abs(x + y) % subdomains.length];
+  const fallbackUrl = `https://${sub}.tile.openstreetmap.fr/hot/${zoom}/${x}/${y}.png`;
+
+  if (CUSTOM_TILE_URL) {
+    const customUrl = CUSTOM_TILE_URL
+      .replace('{s}', sub)
+      .replace('{z}', String(zoom))
+      .replace('{x}', String(x))
+      .replace('{y}', String(y))
+      .replace('{r}', '');
+    return [customUrl, fallbackUrl];
+  }
+
+  return [`https://tile.openstreetmap.org/${zoom}/${x}/${y}.png`, fallbackUrl];
+}
+
 export interface PdfMapPin {
   lat: number;
   lng: number;
@@ -116,7 +134,7 @@ export interface PdfMapPin {
 }
 
 /**
- * Renders an OpenStreetMap-based basemap (CARTO Positron CDN with CORS) + priority crime markers
+ * Renders an OpenStreetMap basemap (with CORS) + priority crime markers
  * onto an offscreen canvas so the A4 PDF includes a crisp real street map without paid APIs.
  * Returns null if tiles cannot be fetched so pdfReportGenerator falls back to its vector graticule map.
  */
@@ -173,26 +191,38 @@ export async function renderOsmMapToDataUrl(
   ctx.fillStyle = '#F1F5F9';
   ctx.fillRect(0, 0, width, height);
 
-  const tileTasks: Array<{ tx: number; ty: number; dx: number; dy: number; url: string }> = [];
-  const subdomains = ['a', 'b', 'c', 'd'];
+  const tileTasks: Array<{
+    tx: number;
+    ty: number;
+    dx: number;
+    dy: number;
+    primaryUrl: string;
+    fallbackUrl: string;
+  }> = [];
 
   for (let tx = minTileX; tx <= maxTileX; tx++) {
     for (let ty = minTileY; ty <= maxTileY; ty++) {
       if (ty < 0 || ty >= maxTileIndex) continue;
       const wrappedX = ((tx % maxTileIndex) + maxTileIndex) % maxTileIndex;
-      const sub = subdomains[Math.abs(tx + ty) % subdomains.length];
-      const url = `https://${sub}.basemaps.cartocdn.com/rastertiles/voyager/${zoom}/${wrappedX}/${ty}.png`;
+      const [primaryUrl, fallbackUrl] = resolvePdfTileUrls(zoom, wrappedX, ty);
       tileTasks.push({
         tx,
         ty,
         dx: Math.round(tx * TILE_SIZE - topLeftWorldX),
         dy: Math.round(ty * TILE_SIZE - topLeftWorldY),
-        url,
+        primaryUrl,
+        fallbackUrl,
       });
     }
   }
 
-  const loadedImages = await Promise.all(tileTasks.map((t) => loadCorsImage(t.url)));
+  const loadedImages = await Promise.all(
+    tileTasks.map(async (t) => {
+      const primary = await loadCorsImage(t.primaryUrl);
+      if (primary) return primary;
+      return loadCorsImage(t.fallbackUrl);
+    })
+  );
   let loadedCount = 0;
   loadedImages.forEach((img, idx) => {
     if (!img) return;
@@ -245,8 +275,8 @@ export async function renderOsmMapToDataUrl(
     ctx.fillText(meta.glyph, px, py + 0.5);
   }
 
-  // OpenStreetMap / CARTO attribution badge (required by OSMF & CARTO license)
-  const attrText = '© OpenStreetMap contributors · © CARTO';
+  // OpenStreetMap attribution badge (required by OSMF ODbL license)
+  const attrText = '© OpenStreetMap contributors';
   ctx.font = '600 13px sans-serif';
   const textWidth = ctx.measureText(attrText).width;
   ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';

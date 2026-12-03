@@ -119,7 +119,7 @@ const ENV_VARS = [
   {
     name: 'VITE_OSM_TILE_URL',
     scope: 'Opcional',
-    purpose: 'Servidor próprio de tiles OpenStreetMap (se omitido, usa CARTO/OSM gratuitamente).',
+    purpose: 'Servidor próprio de tiles OpenStreetMap (se omitido, usa tiles OpenStreetMap gratuitos sem chave de API).',
   },
   {
     name: 'VITE_OSM_TILE_ATTRIBUTION',

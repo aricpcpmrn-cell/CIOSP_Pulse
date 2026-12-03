@@ -70,9 +70,7 @@ export function PrintableReportView({
   });
   const [chartMode, setChartMode] = useState<'empilhado' | 'total'>('empilhado');
   const [clusterMarkers, setClusterMarkers] = useState<boolean>(false);
-  const [tileProviderId] = useState<OsmTileProviderId>(
-    OSM_TILE_PROVIDERS.find((p) => p.id === 'carto_voyager')?.id ?? OSM_TILE_PROVIDERS[0].id
-  );
+  const [tileProviderId] = useState<OsmTileProviderId>(OSM_TILE_PROVIDERS[0].id);
   const [pdfBusyAction, setPdfBusyAction] = useState<'download' | 'print' | 'preview' | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
   const [previewPdf, setPreviewPdf] = useState<{
